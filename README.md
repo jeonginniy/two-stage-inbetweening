@@ -10,8 +10,11 @@
 |---|---|---|
 | 1 | 데이터 파이프라인: BVH 읽기 → 모델 입력 표현 → 원래 형태로 복원 | ✅ 완료 (연구실 실제 LaFAN1 검증 통과) |
 | **2** | **Context Transformer 구현 + 학습** | ✅ 구현·가짜 데이터 테스트 완료 / 🔬 실제 학습은 연구실 |
-| 3 | Detail Transformer 구현 + 학습 | ✅ 브랜치 `detail-transformer`: 구현·학습 완료 (500k, `experiments/det_base/best.pth` = iteration 498000). 결과는 아래 "3단계 결과" |
+| 3 | Detail Transformer 구현 + 학습 | ✅ 구현·학습 완료. 최종 = `experiments/det_cont/best.pth` (1M 까지 이어서 학습, iteration 978000; 500k 판은 `det_base`). 결과는 아래 "3단계 결과" |
 | 4 | 평가 (공식 README 수치와 비교) + 시각화 | 🔨 브랜치 `viz-update`: 구간별 색 비교 영상 ✅, 길이별 L2P/L2Q/NPSS/발 미끄러짐 ✅ (Context only) |
+| 발→몸 | 발 조건 전신 예측 (교수님 피드백 2단계: 발 → 몸). 1차 = 정답 발 조건 (상한) | ✅ 학습·평가 완료 (브랜치 `feat/feet-to-body`, `experiments/feet_to_body/best.pth` = iteration 164000). 정답 발: trans 30 L2P 0.650 (Two-stage 0.991), 예측한 발: 0.954. 결과 표는 [feet_to_body/README.md](feet_to_body/README.md). 2차 (예측한 발로 학습, `experiments/feet_to_body_pred/`, best = 152000) 완료: trans 30 L2P 0.942 로 1차 (0.954) 와 거의 같음. Two-stage 보다 좋은 길이는 trans 30 뿐. 발 오차 민감도 (trans 30: 발 오차 6.9 → 5.2 cm 면 L2P 0.84)·영상 (`outputs/videos/feet_to_body/`)·발 전용 모델 v2 ([foot_v2/README.md](foot_v2/README.md): 발 속도 손실, 발 L2 는 그대로 6.9 → 6.8 cm, 발 미끄러짐만 −7%) |
+| 발 | 발 전용 In-betweening (교수님 피드백: 발만 먼저 예측) | ✅ 학습·평가 완료 (브랜치 `feat/foot-only`, `experiments/foot_only/best.pth` = iteration 454000, `outputs/eval/foot_only/`), 발 영상 ✅ (`foot_only/render_feet.py`) |
+| 긴 구간 | 긴 transition 재학습 (MotionBricks 참고, 목표: 10 초까지 정확 + 발 미끄러짐·자세 무너짐 없음) | ✅ 학습·평가 완료 (`experiments/ctx_long_pp/best.pth` = iteration 295000, `outputs/eval/ctx_long_pp/`). trans 90 / 150 / 300 L2P 6.31 / 12.48 / 21.80 → 4.22 / 8.41 / 17.75, 경계 점프 75 → 0.75 cm/frame. 짧은 길이 (≤ 30) 는 7–16% 나빠서 Two-stage 를 쓴다. 아래 "긴 transition 재학습 결과", [docs/assumptions.md](docs/assumptions.md) J 절 |
 
 ### 1단계 결과 (연구실, 실제 LaFAN1)
 
@@ -96,6 +99,81 @@ Context Transformer 만 평가 (Detail Transformer 미구현). `best.pth` (itera
 - 결과: `outputs/eval/det_cont_official/`, `outputs/eval/det_cont_long/`. det_base 결과·영상 사본은
   `outputs/archive/2026-11-13_ctx_base_det_base/`.
 
+### 발 전용 모델 (브랜치 `feat/foot-only`)
+
+transition 구간에서 전신 대신 **발 4관절 (LeftFoot, LeftToe, RightFoot, RightToe) 위치 + 접촉 4채널**만 예측한다.
+Context Transformer 구조와 ctx_base 학습 설정을 그대로 쓰고 입출력만 바꿨다 (입력 148 = 전신 135 + 아는 프레임 발 위치 12 + 마스크,
+출력 16). 손실 = 발 위치 L1 (cm) + 접촉 BCE. 코드·실행 방법은 [foot_only/README.md](foot_only/README.md), 결정·가정은
+[docs/assumptions.md](docs/assumptions.md) H 절.
+
+500k 학습 (3시간 19분), best = iteration 454000. val 분할 (제약 프레임·후처리 없음):
+
+| trans | 발 L2 (cm) | 접촉 acc (출력) | 접촉 F1 발목 L / R | 접촉 F1 발끝 L / R |
+|---|---|---|---|---|
+| 5 | 0.99 | 0.906 | 0.80 / 0.75 | 0.87 / 0.87 |
+| 15 | 2.70 | 0.894 | 0.78 / 0.73 | 0.84 / 0.84 |
+| 30 | 6.75 | 0.868 | 0.70 / 0.69 | 0.80 / 0.80 |
+
+- 발목 접촉 F1 은 발끝보다 ~0.1 낮고 50k 이후 오르지 않는다 (H9).
+
+평가 (`python foot_only/eval_foot.py`, 공식 벤치마크 2232 클립 / long 평가셋, 발 4관절만 비교, H10):
+
+| trans | 발 L2 (cm) foot-only / Two-stage / Context+후처리 / SLERP | 발 미끄러짐 (cm/frame, GT 0.08) 같은 순서 |
+|---|---|---|
+| 5 | 1.00 / **0.96** / 1.28 / 3.78 | **0.102** / 0.140 / 0.177 / 1.181 |
+| 15 | **2.73** / 3.17 / 4.00 / 14.22 | **0.110** / 0.179 / 0.315 / 1.936 |
+| 30 | **6.91** / 7.81 / 8.89 / 24.40 | **0.191** / 0.281 / 0.476 / 1.632 |
+| 45 (밖) | **14.67** / 15.82 / 16.98 / 32.35 | **0.334** / 0.555 / 0.909 / 1.544 |
+| 60 (밖, long) | **25.06** / 26.84 / 27.93 / 42.56 | **0.445** / 0.895 / 1.258 / 1.417 |
+| 90 (밖, long) | **50.04** / 52.52 / 52.10 / 62.83 | **0.569** / 1.164 / 1.445 / 1.169 |
+
+- 발만 예측하면 발 위치·발 미끄러짐 모두 Two-stage 보다 좋다 (trans 30 발 미끄러짐 −32%). 접촉 출력 F1 도 0.768 vs 0.740.
+- 하지만 학습 범위 밖에서는 발 전용 모델도 같이 무너진다 (trans 90 발 L2 50 cm). 긴 구간 문제는 출력 차원을 줄여도 남는다.
+- 영상 (`python foot_only/render_feet.py` → `outputs/videos/foot_only/`): 학습 범위 안에서는 foot-only 가 딛은 발을 더 잘 고정하지만,
+  장애물 위처럼 높은 곳의 접촉은 땅 쪽으로 끌어내리고, trans 90 에서는 서 있는 발도 돌아다닌다 (클립별 설명 `foot_only/README.md`).
+- 결과: `outputs/eval/foot_only/`, 계획·결정: [docs/foot_only_eval_plan.md](docs/foot_only_eval_plan.md).
+
+### 긴 transition 재학습 결과 (MotionBricks 참고, docs/assumptions.md J 절)
+
+목표: (1) 긴 transition (최대 300 프레임 = 10 초) 에서도 정확한 예측, (2) 발 미끄러짐을 포함한 자세 무너짐이 없을 것.
+새 파일 없이 기존 코드에 옵션을 더했고 (설정에 없으면 ctx_base 와 같은 동작), 최종 모델 `experiments/ctx_long_pp/` 를 학습했다.
+
+| 찾은 문제 | 고친 것 (설정 키) |
+|---|---|
+| 학습 길이가 5–30 뿐이라 30 넘으면 외삽 | 학습 범위 5–300, 길이 분포 log-uniform (`data.max_trans`, `train.trans_dist`) — J1, J2 |
+| 후처리 (식 23, 상수 δ) 가 못 미친 거리를 경계에서 순간이동으로 메움 | 양 끝 어긋남을 선형으로 나누는 ramp 후처리 (`train.postprocess_mode`) — J5 |
+| 긴 구간은 거의 항상 제약 프레임이 생겨 평가 조건 (제약 없음) 과 다름 | 배치 50% 는 제약 없음, 시도 상한 3 (`train.midway_none_p`, `midway_max`) — J3 |
+| L_smooth 가 속도 자체를 0 쪽으로 당겨 덜 움직임 | 정답 속도와 비교하는 L_vel, 정답 접촉 × 발 속도 L_foot (`loss.w_vel`, `w_foot`) — J4 |
+| 위치 인코딩에 거리 (프레임) 를 그대로 넣어 ±311 에서 포화 | 초 단위로 줄임 (`model.pe_scale` 1/30) — J6 |
+| 후처리가 퍼뜨리는 루트 이동이 디딘 발을 미끄러뜨림 | 예측 발 높이 가중 미끄러짐 손실 L_skate + 후처리한 출력에서 손실 계산 (`loss.w_skate`, `train.loss_on_postprocess`) — J12, J13 |
+| (추론) 남은 발 미끄러짐 | 발 고정 2-뼈 IK 후처리 (`eval_lengths.py --methods model_lock`, `render_samples.py --lock`) — J9, J9b, J14 |
+
+long 평가셋 2151 클립 L2P (굵게 = 그 길이에서 가장 좋음):
+
+| trans (초) | ctx_base | Two-stage | **ctx_long_pp** | ctx_long_pp + 발 고정 | SLERP |
+|---|---|---|---|---|---|
+| 5 (0.17) | 0.130 | **0.114** | 0.150 | 0.155 | 0.376 |
+| 30 (1) | 1.044 | **0.998** | 1.114 | 1.156 | 2.339 |
+| 60 (2) | 3.163 | 3.130 | **2.482** | 2.653 | 4.790 |
+| 90 (3) | 6.311 | 6.463 | **4.222** | 4.480 | 7.457 |
+| 150 (5) | 12.48 | 13.11 | **8.407** | 8.705 | 12.26 |
+| 300 (10) | 21.80 | 23.34 | **17.75** | 18.00 | 20.23 |
+
+자세 무너짐 (long 평가셋, ctx_base → ctx_long_pp + 발 고정. GT: 발 미끄러짐 0.08, 경계 점프 0, 떨림 0.75):
+
+| trans | 발 미끄러짐 (cm/frame) | 경계 점프 (cm/frame) | 떨림 (cm/frame²) |
+|---|---|---|---|
+| 30 | 0.48 → 0.27 | 1.37 → 0.80 | 0.82 → 0.82 |
+| 90 | 1.44 → 0.33 | 10.5 → 0.93 | 1.54 → 0.61 |
+| 150 | 1.29 → 0.22 | 25.1 → 0.98 | 2.29 → 0.47 |
+| 300 | 0.48 → 0.10 | 75.2 → 1.02 | 1.93 → 0.31 |
+
+- 2–10 초에서 L2P 19–33% 좋아졌고 모든 길이에서 SLERP 보다 좋다 (ctx_base 는 5 초부터 SLERP 보다 나빴음). 경계 순간이동과 떨림 폭주가 없어졌다.
+- 쓰는 법: **≤ 30 프레임은 Two-stage, ≥ 45 프레임은 ctx_long_pp + 발 고정**. 한 모델로 짧은 길이까지 지키지는 못했다 (≤ 30 에서 L2P +7–16%).
+- 남은 한계: 10 초 동작은 실제보다 느리고 밋밋하다 (루트 속도 GT 의 64%, 떨림 GT 의 1/4 = 평균 동작). 결정적 회귀의 한계라
+  생성 모델이나 중간 keyframe 이 필요하다. 발 고정 없이는 미끄러짐이 GT 의 6–11 배 (trans ≥ 30).
+- 영상: `outputs/videos/trans_{90,150,300}_ctx_long_pp{,_lock}/` (ctx_base 영상 `trans_{90,150,300}/` 과 같은 클립).
+
 ## 폴더 구조
 
 ```
@@ -140,12 +218,15 @@ two_stage_inbetweening/
 │   │   └── baselines.py           SLERP 보간, zero-velocity 기준선
 │   └── visualization/           4단계
 │       └── skeleton_video.py      구간별 색 GT | PRED 비교 영상
+├── foot_only/                 발 전용 모델 (데이터, 모델, 학습, 평가, 영상; configs/foot_only.yaml, configs/{eval,viz}/foot_only.yaml, README 참고)
+├── feet_to_body/              발 → 몸 모델 (발 조건으로 전신 예측: 학습, 평가; configs/feet_to_body.yaml, configs/eval/feet_to_body.yaml, README 참고)
 ├── scripts/                   실행 스크립트 (데모, 연구실 검증, 통계 계산, train_context.py, train_detail.py)
 ├── tests/                     pytest 테스트 (+ 가짜 데이터 생성 도우미)
 └── docs/                      정리 노트
     ├── assumptions.md           가정/미확인 사항 ← 꼭 읽기
     ├── data_representation.md   논문 3.2 정리
-    └── context_detail_connection.md  Context ↔ Detail 연결 정리
+    ├── context_detail_connection.md  Context ↔ Detail 연결 정리
+    └── foot_only_eval_plan.md   발 전용 모델 다음 평가 준비 메모
 ```
 
 각 폴더의 `README.md` 에 더 자세한 설명이 있다.
