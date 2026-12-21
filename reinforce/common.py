@@ -10,6 +10,7 @@
     models = load_models(rcfg, device)                # ctx_base, det_cont, 발 → 몸 2 개, 발 전용 2 개 (K1)
     off = OfficialPreds(rcfg, ecfg, set_name, trans)  # 공식 Context / Two-stage 예측 (A1, K3)
     preds = predict_batch(batch, idx, trans, models, off)    # 방법별 (B, L, D) 전신 / (B, L, 4, 3) 발
+    preds = predict_batch(..., body_window="train_hold")      # B1 (K14): 발 → 몸 을 학습 창 길이로 채워 실행
     per_clip = clip_metrics(...)                      # L2P, L2Q, 발 L2, 미끄러짐, 분해 (클립별)
 
 좌표: 모두 학습용 정렬 좌표 (마지막 context 프레임 루트 XZ = 0, +X 방향, Y 위, cm).
@@ -25,12 +26,15 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from feet_to_body.data import foot_condition
 from feet_to_body.evaluate import BodyRun, check_same_stats, load_body_run, predict_bodies, predicted_cond
+from feet_to_body.train_utils import run_body_model
 from foot_only.data import FOOT_DIM, FOOT_JOINT_NAMES, N_FOOT, FootBatch, foot_indices
 from foot_only.evaluate import FootRun, load_foot_run
 from src.config import load_named_config, resolve_path
 from src.data.representation import encode_pose
 from src.evaluation.inference import DetailRun, LoadedRun, cut_batch, load_detail, load_run
+from src.training.context_inputs import TransitionSpec, postprocess
 from src.evaluation.metrics import (
     foot_skating_per_clip,
     global_quats,
@@ -44,6 +48,8 @@ from src.evaluation.metrics import (
 BODY_METHODS = ("off_two_stage", "off_ctx_post", "two_stage", "ctx_post", "f2b_pred_post", "f2b_pred", "f2b_gt", "interp")
 FEET_ONLY = ("foot_only", "foot_g22")
 TOE_IN_FEET = (1, 3)        # FOOT_JOINT_NAMES 안 LeftToe, RightToe 의 위치
+BODY_WINDOWS = ("eval", "train_hold")   # 발 → 몸 모델 창 규칙 [결정 K14]. eval = A 단계 (기존)
+F2B_NAMES = {"f2b_pred": "body_pred", "f2b_pred_post": "body_pred_post"}
 
 
 def load_configs() -> tuple[dict, dict]:
@@ -187,9 +193,56 @@ def foot_batch(pb, batch: dict, L: int, models: Models) -> FootBatch:
     return FootBatch(pb=pb, foot_raw=foot_raw, foot=models.foot.foot_norm.normalize(foot_raw), contact=labels)
 
 
+# -----------------------------------------------------------------------------
+# B1: 발 → 몸 모델의 창 규칙 (K14)
+# -----------------------------------------------------------------------------
+def body_train_window(body: BodyRun) -> int:
+    """몸 run 의 학습 창 길이 (experiments/<run>/config.yaml 의 data.splits.train.window, 발 → 몸 은 42)."""
+    return int(body.cfg["data"]["splits"]["train"]["window"])
+
+
+def pad_body_inputs(x_gt: Tensor, cond: Tensor, tgt: int, train_window: int) -> tuple[Tensor, Tensor]:
+    """몸 모델 입력을 학습 창 길이로 늘리고, target 뒤 발 조건을 target 값으로 고정한다 [결정 K14].
+
+    입력:
+        x_gt  : (B, L, D)  정규화된 정답 전신 (평가 창, L = ctx + trans + 2)
+        cond  : (B, L, 16) 발 조건 (발 위치 12 정규화 + 접촉 4)
+        tgt   : target 프레임 번호 (= ctx + trans)
+        train_window : 몸 모델의 학습 창 (42)
+    출력:  (B, W, D), (B, W, 16),  W = max(L, train_window)
+        x_gt 의 늘린 프레임은 마지막 프레임 복사다. target 뒤 프레임은 data mask (m_in) 가 0 이라
+        build_context_input 에서 0 이 되므로, 이 값은 모델에 들어가지 않는다 (정답을 더 쓰지 않음).
+        cond 는 target 뒤 (target+1 부터) 를 모두 target 프레임 값으로 바꾼다 (hold_after_target).
+    """
+    B, L, _ = x_gt.shape
+    W = max(L, int(train_window))
+    if W > L:
+        x_gt = torch.cat([x_gt, x_gt[:, -1:].expand(B, W - L, x_gt.shape[2])], dim=1)
+        cond = torch.cat([cond, cond[:, -1:].expand(B, W - L, cond.shape[2])], dim=1)
+    return x_gt, hold_after_target(cond, tgt)
+
+
+@torch.no_grad()
+def run_body_window(body: BodyRun, x_gt: Tensor, cond: Tensor, spec: TransitionSpec, layout,
+                    body_window: str = "eval") -> Tensor:
+    """발 → 몸 모델 한 번 실행. 출력 (B, L, D) 정규화된 전신 (transition 은 예측, 나머지는 정답).
+
+    body_window:
+        "eval"       : 평가 창 그대로 (A 단계, feet_to_body.evaluate.predict_bodies 와 같은 계산)
+        "train_hold" : pad_body_inputs 로 학습 창까지 늘려 실행하고 앞 L 프레임만 돌려준다 (K14)
+    """
+    if body_window not in BODY_WINDOWS:
+        raise ValueError(f"body_window 는 {BODY_WINDOWS} 중 하나: {body_window!r}")
+    if body_window == "eval":
+        return run_body_model(body.model, x_gt, cond, spec, layout, body.attend_all)
+    L = x_gt.shape[1]
+    xp, cp = pad_body_inputs(x_gt, cond, spec.target_idx, body_train_window(body))
+    return run_body_model(body.model, xp, cp, spec, layout, body.attend_all)[:, :L]
+
+
 @torch.no_grad()
 def predict_batch(batch: dict, idx: slice, trans: int, models: Models, off: OfficialPreds | None,
-                  methods=BODY_METHODS + FEET_ONLY) -> BatchPred:
+                  methods=BODY_METHODS + FEET_ONLY, body_window: str = "eval") -> BatchPred:
     """평가셋 배치 하나 → 방법별 전신 (FK) 과 발 위치.
 
     입력:  batch (LafanDataset 배치, 길이 W ≥ ctx + trans + 2), idx = 이 배치의 클립 행 범위 (공식 npz 용)
@@ -198,21 +251,45 @@ def predict_batch(batch: dict, idx: slice, trans: int, models: Models, off: Offi
         f2b_gt  : predict_bodies (body_gt, 정답 발)
         off_*   : OfficialPreds.x_raw
     발 전용:  foot_only = f2b_pred 에 조건으로 준 발 (foot_only/best 예측), foot_g22 = predicted_cond(foot_g22)
+    body_window (K14): "eval" = A 단계 그대로. "train_hold" = 발 → 몸 세 방법만 run_body_window 로 다시 계산
+                       (나머지 방법은 창과 무관하므로 같은 값)
     """
+    if body_window not in BODY_WINDOWS:
+        raise ValueError(f"body_window 는 {BODY_WINDOWS} 중 하나: {body_window!r}")
     run = models.ctx
     m1 = [m for m in ("ctx_post", "two_stage", "interp") if m in methods]
     want_pred = [m for m in ("f2b_pred", "f2b_pred_post") if m in methods]
-    names1 = m1 + [{"f2b_pred": "body_pred", "f2b_pred_post": "body_pred_post"}[m] for m in want_pred]
-    if "foot_only" in methods and "body_pred" not in names1:
-        names1.append("body_pred")
-    bp = predict_bodies(batch, trans, run, names1, body=models.body_pred, foot=models.foot, det=models.det)
-    pb, spec = bp.pb, bp.spec
-    L = pb.x_gt.shape[1]
-    x_raw = {m: bp.preds[m] for m in m1}
-    for m in want_pred:
-        x_raw[m] = bp.preds[{"f2b_pred": "body_pred", "f2b_pred_post": "body_pred_post"}[m]]
-    if "f2b_gt" in methods:
-        x_raw["f2b_gt"] = predict_bodies(batch, trans, run, ["body_gt"], body=models.body_gt).preds["body_gt"]
+    x_raw: dict[str, Tensor] = {}
+    if body_window == "eval":                                   # A 단계와 같은 코드 경로 (결과가 바뀌지 않게)
+        names1 = m1 + [F2B_NAMES[m] for m in want_pred]
+        if "foot_only" in methods and "body_pred" not in names1:
+            names1.append("body_pred")
+        bp = predict_bodies(batch, trans, run, names1, body=models.body_pred, foot=models.foot, det=models.det)
+        pb, spec = bp.pb, bp.spec
+        L = pb.x_gt.shape[1]
+        x_raw.update({m: bp.preds[m] for m in m1})
+        for m in want_pred:
+            x_raw[m] = bp.preds[F2B_NAMES[m]]
+        if "f2b_gt" in methods:
+            x_raw["f2b_gt"] = predict_bodies(batch, trans, run, ["body_gt"], body=models.body_gt).preds["body_gt"]
+        feet_pred = bp.cond_feet.get("body_pred")
+    else:                                                       # B1: 발 → 몸 만 학습 창 규칙으로
+        bp = predict_bodies(batch, trans, run, m1, det=models.det)
+        pb, spec = bp.pb, bp.spec
+        L = pb.x_gt.shape[1]
+        x_raw.update({m: bp.preds[m] for m in m1})
+        fb = foot_batch(pb, batch, L, models)                   # 발 통계는 load_models 에서 같음을 확인함
+        feet_pred = None
+        if want_pred or "foot_only" in methods:
+            cond_p, feet_pred = predicted_cond(models.foot, fb, spec, run.layout)   # 발 전용 모델: 창과 무관
+            y = run_body_window(models.body_pred, pb.x_gt, cond_p, spec, run.layout, body_window)
+            if "f2b_pred" in methods:
+                x_raw["f2b_pred"] = run.norm.denormalize(y)
+            if "f2b_pred_post" in methods:
+                x_raw["f2b_pred_post"] = run.norm.denormalize(postprocess(y, pb.x_gt, spec))   # 식 23
+        if "f2b_gt" in methods:
+            y = run_body_window(models.body_gt, pb.x_gt, foot_condition(fb), spec, run.layout, body_window)
+            x_raw["f2b_gt"] = run.norm.denormalize(y)
     for m in ("off_two_stage", "off_ctx_post"):
         if m in methods:
             x_raw[m] = off.x_raw(m, idx, pb.x_gt_raw, run.ctx, run.layout.dim)
@@ -226,7 +303,7 @@ def predict_batch(batch: dict, idx: slice, trans: int, models: Models, off: Offi
         feet[m] = gpos[:, :, fidx]
     B = gpos_gt.shape[0]
     if "foot_only" in methods:
-        feet["foot_only"] = bp.cond_feet["body_pred"].reshape(B, L, N_FOOT, 3)
+        feet["foot_only"] = feet_pred.reshape(B, L, N_FOOT, 3)
     if "foot_g22" in methods:
         fb = foot_batch(pb, batch, L, models)
         feet["foot_g22"] = predicted_cond(models.foot_g22, fb, spec, run.layout)[1].reshape(B, L, N_FOOT, 3)
@@ -371,7 +448,7 @@ def joint_names() -> tuple[str, ...]:
 
 
 def out_dir(rcfg: dict) -> Path:
-    """결과 폴더 (outputs/reinforce)."""
+    """결과 폴더 (reinforce.yaml out_dir = outputs/reinforce; eval_all/analyze 의 --tag 가 있으면 그 아래 폴더)."""
     p = resolve_path(rcfg["out_dir"])
     p.mkdir(parents=True, exist_ok=True)
     return p

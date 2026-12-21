@@ -25,6 +25,7 @@
 실행 (프로젝트 루트, GPU, 학습이 돌고 있지 않을 때):
     python reinforce/eval_all.py                         # 전부
     python reinforce/eval_all.py --sets official --lengths 30
+    python reinforce/eval_all.py --body-window train_hold     # B1 (K14) → outputs/reinforce/b1_train_hold/perclip/
 """
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ from torch.utils.data import DataLoader  # noqa: E402
 from eval_lengths import load_bench_stats  # noqa: E402  (L2P 통계: 기존 평가와 같은 캐시)
 from foot_only.evaluate import motion_name  # noqa: E402
 from reinforce.common import (  # noqa: E402
-    BODY_METHODS, FEET_ONLY, DecompAccumulator, OfficialPreds, clip_metrics, load_configs, load_models, out_dir,
+    BODY_METHODS, BODY_WINDOWS, FEET_ONLY, DecompAccumulator, OfficialPreds, clip_metrics, load_configs, load_models, out_dir,
     predict_batch, skate_cfg_frames,
 )
 from src.evaluation.inference import build_eval_dataset  # noqa: E402
@@ -60,12 +61,16 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--batch-size", type=int, default=None)
     ap.add_argument("--env", default=None)
     ap.add_argument("--device", default=None)
+    ap.add_argument("--body-window", default="eval", choices=BODY_WINDOWS,
+                    help="발 → 몸 모델 창 규칙 [K14]. eval = A 단계 (기본), train_hold = 학습 창 길이 + target 뒤 발 고정")
+    ap.add_argument("--tag", default=None,
+                    help="결과를 outputs/reinforce/<tag>/ 에 저장 (기본: eval 이면 없음, train_hold 이면 b1_train_hold)")
     return ap.parse_args()
 
 
 @torch.no_grad()
 def eval_set_length(ds, set_name: str, trans: int, models, rcfg, mean, std, skate, f4_height: float,
-                    batch_size: int) -> tuple[dict, list, dict]:
+                    batch_size: int, body_window: str = "eval") -> tuple[dict, list, dict]:
     """평가셋 하나 × 길이 하나. 출력: (npz 로 저장할 배열 dict, 분해 행 목록, 공식 예측 확인 오차)."""
     run = models.ctx
     off = OfficialPreds(rcfg, set_name, trans)
@@ -80,7 +85,7 @@ def eval_set_length(ds, set_name: str, trans: int, models, rcfg, mean, std, skat
         B = batch["root_pos"].shape[0]
         idx = slice(start, start + B)
         start += B
-        bp = predict_batch(batch, idx, trans, models, off, methods)
+        bp = predict_batch(batch, idx, trans, models, off, methods, body_window)
         q_gt = global_quats(bp.grot_gt)
         s = bp.frames
         toes_gt = bp.feet_gt[:, :, [1, 3]]
@@ -108,6 +113,9 @@ def eval_set_length(ds, set_name: str, trans: int, models, rcfg, mean, std, skat
 def main() -> None:
     args = parse_args()
     rcfg, ecfg = load_configs()
+    tag = args.tag or (None if args.body_window == "eval" else f"b1_{args.body_window}")
+    if tag:                                                       # A 단계 결과 (outputs/reinforce/perclip) 는 그대로 둔다
+        rcfg["out_dir"] = f"{rcfg['out_dir']}/{tag}"
     if args.env:
         import os
         os.environ["TSI_ENV"] = args.env
@@ -119,7 +127,7 @@ def main() -> None:
     bs = int(args.batch_size or rcfg["batch_size"])
     od = out_dir(rcfg) / "perclip"
     od.mkdir(parents=True, exist_ok=True)
-    info = {"models": models.describe(), "skate_ratio": skate, "f4_height_cm": f4_height, "batch_size": bs,
+    info = {"models": models.describe(), "body_window": args.body_window, "tag": tag, "skate_ratio": skate, "f4_height_cm": f4_height, "batch_size": bs,
             "official_check": {}, "time": datetime.now().isoformat(timespec="seconds")}
     print("모델:", json.dumps(info["models"], ensure_ascii=False))
     print("미끄러짐 비율 설정 (K8):", skate)
@@ -136,7 +144,8 @@ def main() -> None:
             if trans not in rcfg["lengths"][set_name]:
                 raise ValueError(f"{set_name} trans {trans} 는 reinforce.yaml 에 없습니다 (공식 예측이 없음).")
             tic = time.time()
-            arrs, rows, chk = eval_set_length(ds, set_name, trans, models, rcfg, mean, std, skate, f4_height, bs)
+            arrs, rows, chk = eval_set_length(ds, set_name, trans, models, rcfg, mean, std, skate, f4_height, bs,
+                                              args.body_window)
             arrs["clip_file"] = np.array(files)
             arrs["clip_start"] = np.array(starts, dtype=np.int64)
             arrs["clip_category"] = np.array(cats)

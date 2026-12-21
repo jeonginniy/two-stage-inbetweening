@@ -19,9 +19,11 @@ bootstrap (K7)
     판정: CI 상한 < 0 → "좋다", 하한 > 0 → "나쁘다", 그 외 "차이 불명" (모든 지표가 낮을수록 좋음).
 
 실행: python reinforce/analyze.py
+      python reinforce/analyze.py --tag b1_train_hold      # B1 (K14): outputs/reinforce/b1_train_hold/ 의 결과
 """
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import sys
@@ -294,7 +296,12 @@ def markdown(main_rows, chk, dec, cat, boot, rcfg) -> str:
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="발 → 몸 보강 분석 (표·분해·동작별·bootstrap)")
+    ap.add_argument("--tag", default=None, help="eval_all.py 의 --tag 와 같게 (outputs/reinforce/<tag>/ 를 읽고 씀)")
+    args = ap.parse_args()
     rcfg, ecfg = load_configs()
+    if args.tag:
+        rcfg["out_dir"] = f"{rcfg['out_dir']}/{args.tag}"
     pc = load_perclip(rcfg)
     od = out_dir(rcfg) / "tables"
     od.mkdir(parents=True, exist_ok=True)

@@ -9,6 +9,8 @@
     4) thirds, hold_after_target, DecompAccumulator, skate_cfg_frames
     5) bootstrap 보조 함수: 복원추출 횟수 행 합 = n, NPSS paired 값의 전체 표본 값 = npss_reduce 차이 (K7)
     6) OfficialPreds.x_raw: 경계·정답이 맞으면 transition 만 바꾸고, 다르면 ValueError (K3)
+    7) B1 창 규칙 (K14): pad_body_inputs 의 모양·고정 값, 늘린 프레임의 전신 값이 출력에 영향을 주지 않음,
+       run_body_window("eval") = 기존 계산, "train_hold" = 늘려서 실행 후 앞 L 프레임
 
 실행: pytest tests/test_reinforce.py -v
 """
@@ -19,15 +21,21 @@ import pytest
 import torch
 
 from reinforce.analyze import boot_counts, paired_values, verdict
+from feet_to_body.evaluate import BodyRun
+from feet_to_body.model import build_body_model
+from feet_to_body.train_utils import run_body_model
 from reinforce.common import (
     DecompAccumulator,
     OfficialPreds,
     foot_error_parts,
     hold_after_target,
+    pad_body_inputs,
+    run_body_window,
     skate_cfg_frames,
     thirds,
 )
-from src.data.representation import encode_pose
+from src.data.representation import FeatureLayout, encode_pose
+from src.training.context_inputs import TransitionSpec
 from src.evaluation.metrics import box_filter_1d, npss_reduce, skating_ratio_per_clip
 from tests.helpers import random_rotations
 
@@ -211,3 +219,65 @@ def test_official_preds_x_raw(tmp_path):
     off_bad = OfficialPreds(_fake_official(tmp_path, root, rot, trans, ctx, bad, pr_rot), "official", trans)
     with pytest.raises(ValueError):
         off_bad.x_raw("off_two_stage", slice(0, B), x_gt, ctx, x_gt.shape[-1])
+
+
+# -----------------------------------------------------------------------------
+# 7) B1 창 규칙 (K14)
+# -----------------------------------------------------------------------------
+TINY_BODY = dict(d_mask=1, n_layer=1, n_head=2, d_model=32, d_head=8, d_ff=32,
+                 d_encoder_h=32, d_decoder_h=32, dropout=0.0, attn_bias=False, attn_scale="d_head")
+
+
+def _tiny_body_run(layout: FeatureLayout, window: int = 42) -> BodyRun:
+    """작은 발 → 몸 모델 (attend_all) 을 BodyRun 으로 감싼다 (통계·체크포인트는 쓰지 않으므로 None)."""
+    torch.manual_seed(0)
+    model = build_body_model(TINY_BODY, layout).eval()
+    cfg = {"data": {"splits": {"train": {"window": window}}}}
+    return BodyRun(cfg, model, None, None, True, {}, None)
+
+
+def test_pad_body_inputs_shapes_and_hold():
+    B, ctx, trans, D = 2, 10, 5, 135
+    L, tgt = ctx + trans + 2, ctx + trans
+    x, cond = torch.randn(B, L, D), torch.randn(B, L, 16)
+    xp, cp = pad_body_inputs(x, cond, tgt, 42)
+    assert xp.shape == (B, 42, D) and cp.shape == (B, 42, 16)
+    assert torch.equal(xp[:, :L], x) and torch.equal(xp[:, L:], x[:, -1:].expand(B, 42 - L, D))
+    assert torch.equal(cp[:, :tgt + 1], cond[:, :tgt + 1])                       # target 까지는 그대로
+    assert torch.equal(cp[:, tgt + 1:], cond[:, tgt:tgt + 1].expand(B, 42 - tgt - 1, 16))   # 뒤는 target 값
+    x2, c2 = pad_body_inputs(x, cond, tgt, 10)                                   # 창이 이미 길면 늘리지 않음
+    assert x2.shape[1] == L and torch.equal(c2[:, L - 1], cond[:, tgt])
+
+
+def test_padded_body_frames_do_not_reach_model():
+    """늘린 프레임의 전신 값 (마지막 프레임 복사) 은 m_in = 0 이라 출력에 영향이 없다 → 정답을 더 쓰지 않음."""
+    layout = FeatureLayout(22)
+    run = _tiny_body_run(layout)
+    B, ctx, trans = 2, 10, 5
+    L, spec = ctx + trans + 2, TransitionSpec(ctx, ctx + trans)
+    x, cond = torch.randn(B, L, layout.dim), torch.randn(B, L, 16)
+    xp, cp = pad_body_inputs(x, cond, spec.target_idx, 42)
+    xq = xp.clone()
+    xq[:, spec.target_idx + 1:] = torch.randn_like(xq[:, spec.target_idx + 1:])   # target 뒤 전신을 아무 값으로
+    with torch.no_grad():
+        y1 = run_body_model(run.model, xp, cp, spec, layout, True)
+        y2 = run_body_model(run.model, xq, cp, spec, layout, True)
+    assert torch.allclose(y1[:, spec.seq_slice], y2[:, spec.seq_slice], atol=1e-6)
+
+
+def test_run_body_window_modes():
+    layout = FeatureLayout(22)
+    run = _tiny_body_run(layout)
+    B, ctx, trans = 2, 10, 5
+    L, spec = ctx + trans + 2, TransitionSpec(ctx, ctx + trans)
+    x, cond = torch.randn(B, L, layout.dim), torch.randn(B, L, 16)
+    with torch.no_grad():
+        ref = run_body_model(run.model, x, cond, spec, layout, True)
+        xp, cp = pad_body_inputs(x, cond, spec.target_idx, 42)
+        ref_pad = run_body_model(run.model, xp, cp, spec, layout, True)[:, :L]
+    assert torch.equal(run_body_window(run, x, cond, spec, layout, "eval"), ref)
+    out = run_body_window(run, x, cond, spec, layout, "train_hold")
+    assert out.shape == (B, L, layout.dim) and torch.allclose(out, ref_pad)
+    assert not torch.allclose(out[:, spec.seq_slice], ref[:, spec.seq_slice])     # attend_all 이라 창 길이에 따라 다름
+    with pytest.raises(ValueError):
+        run_body_window(run, x, cond, spec, layout, "other")

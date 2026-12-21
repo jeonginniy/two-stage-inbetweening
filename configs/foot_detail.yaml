@@ -1,0 +1,61 @@
+# =============================================================================
+# 발 전용 Detail 설정 (B2, 브랜치 feat/reinforce, docs/assumptions.md K15)
+# -----------------------------------------------------------------------------
+# - 사용처: foot_detail/ (foot_detail/model.py 의 load_foot_detail_config 로 읽음)
+# - 목표: 고정된 발 전용 모델 (1 단계) 이 채운 발 위치·접촉을 Detail Transformer (논문 3.4) 로 다듬는다
+#     입력 152 = 전신 135 (아는 프레임만) + 발 조건 16 (발 위치 12 + 접촉 4) + m_in 1
+#     출력 16  = 발 위치 12 (정규화된 절대값) + 접촉 로짓 4
+# - 정규화 통계 (전신·발) 는 1 단계 run 의 config.yaml 에 적힌 파일을 그대로 쓴다 (같은 공간이어야 함).
+# - 값의 출처:
+#     [det_base]  = Detail Transformer (experiments/det_base, configs/model/detail.yaml) 와 같은 값
+#     [foot_only] = 발 전용 모델 (configs/foot_only.yaml, assumptions H 절) 과 같은 값
+#     [결정 K15]  = 이 단계에서 정한 값
+# =============================================================================
+
+# [결정 K15] 1 단계 = 발 전용 모델 (학습하지 않음). 프로젝트 루트 기준 경로. --stage1-ckpt 로 바꿀 수 있다.
+stage1:
+  ckpt: experiments/foot_only/best.pth
+
+# 모델: src/models/detail_transformer.py 의 DetailTransformer 그대로 (Keyframe PE 없음, 마스크 = 그림 5b)
+model:
+  d_mask: 1              # [det_base]
+  n_layer: 6             # [det_base]
+  n_head: 8              # [det_base]
+  d_model: 512           # [det_base]
+  d_head: 64             # [det_base]
+  d_ff: 512              # [det_base]
+  d_encoder_h: 512       # [det_base]
+  d_decoder_h: 512       # [det_base]
+  dropout: 0.0           # [det_base]
+  attn_bias: false       # [det_base]
+  attn_scale: d_head     # [det_base]
+
+train:
+  batch_size: 32         # [det_base]
+  grad_accum_steps: 1    # [det_base]
+  amp: null              # [det_base] null | fp16 | bf16
+  base_lr: 0.025         # [det_base] Noam: lr = base_lr × min(it·warmup^-1.5, it^-0.5)
+  warmup_iters: 8000     # [det_base]
+  adam_betas: [0.9, 0.999]   # [det_base]
+  weight_decay: 0.0      # [det_base]
+  grad_clip: null        # [det_base]
+  max_iters: 500000      # [det_base] (det_base 는 500k, det_cont 는 1M 까지 이어서)
+  seed: 0                # [det_base]
+  # transition 길이: configs/data/lafan1.yaml 의 min_trans 5 / max_trans 30, train window 42 (같은 파일)
+  midway_targets_amount: 0.1   # [det_base] 학습 때만. 검증·평가에서는 제약 프레임 없음
+  midway_targets_p: 0.5        # [det_base]
+  log_interval: 100            # [det_base]
+  val_interval: 2000           # [det_base]
+  ckpt_interval: 5000          # [det_base]
+  val_trans: [5, 15, 30]       # [det_base] 마지막 값의 val{t}_loss 로 best 를 고른다 [foot_only H6]
+  val_batch_size: 64           # [det_base]
+  val_split: val               # [det_base]
+
+# L = w_pos · L_pos + w_contact · L_contact  (transition 프레임만, 제약 프레임 포함) [foot_only H7]
+#   L_pos     : 역정규화한 발 위치 (cm) 의 L1, 12 좌표 평균
+#   L_contact : 접촉 로짓 4 의 BCE
+#   1 단계와 같은 손실이라, 1 단계 대비 차이는 2 단계 구조 탓으로 돌릴 수 있다 [결정 K15]
+loss:
+  w_pos: 1.0                   # [foot_only]
+  w_contact: 1.0               # [foot_only]
+  contact_pos_weight: null     # [foot_only]

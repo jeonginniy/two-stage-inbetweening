@@ -19,6 +19,16 @@
 | 6 | 내 저장소 (CPU) | `python reinforce/analyze.py` | `outputs/reinforce/tables/{tables.md, main, readme_check, decomp, category, bootstrap}.csv` | 약 10 초 |
 | 7 | 내 저장소 (GPU) | `python reinforce/diag_short.py` | `outputs/reinforce/diag_short/{variants, profile, val_curves}.csv`, `diag.md` | 약 25 초 |
 
+### B1: 발 → 몸 창 규칙 `train_hold` (K14)
+
+```bash
+python reinforce/eval_all.py --body-window train_hold     # → outputs/reinforce/b1_train_hold/perclip/ (A 단계 결과는 그대로)
+python reinforce/analyze.py --tag b1_train_hold           # → outputs/reinforce/b1_train_hold/tables/
+# [official t   5] 2232 클립, 8초 | L2P ... f2b_pred_post 0.1265, f2b_pred 0.1715, f2b_gt 0.1460, ...
+```
+
+발 → 몸 세 방법 (`f2b_pred`, `f2b_pred_post`, `f2b_gt`) 만 바뀌고, 값은 `diag_short.py` 의 `train42_hold` 와 같아야 한다.
+
 ### 공식 Two-stage 내보내기 (3 번)
 
 공식 저장소 파일은 고치지 않는다. 새 스크립트는 clone 의 `ext/` 안에만 둔다 (CLAUDE.md 의 비교용 예외).
@@ -49,7 +59,7 @@ pytest tests/test_reinforce.py -q
 | 파일 | 하는 일 |
 |---|---|
 | `export_clips.py` | 평가셋 (official 2232, long 2151) 의 클립 목록 (BVH 이름, 시작 프레임) 을 JSON 으로 |
-| `common.py` | 모델 로드, 공식 포즈 읽기 (`OfficialPreds`), 한 배치의 모든 방법 예측 (`predict_batch`), 발 오차 분해 (`foot_error_parts`), 클립별 지표 (`clip_metrics`), 표준 미끄러짐 비율 설정 |
+| `common.py` | 모델 로드, 발 → 몸 창 규칙 (`run_body_window`, K14), 공식 포즈 읽기 (`OfficialPreds`), 한 배치의 모든 방법 예측 (`predict_batch`), 발 오차 분해 (`foot_error_parts`), 클립별 지표 (`clip_metrics`), 표준 미끄러짐 비율 설정 |
 | `eval_all.py` | 셋·길이마다 모든 방법의 클립별 지표를 npz 로 저장 (A1, A2, A5) |
 | `analyze.py` | 주 표, README 확인, 발 오차 분해, 동작별 (A3), paired bootstrap (A4) |
 | `diag_short.py` | 정답 발 trans 5 이상 현상 진단 (A6): 창 길이 · target 뒤 발 · 후처리 · best vs last · val 곡선 |
