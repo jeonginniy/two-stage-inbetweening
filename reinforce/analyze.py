@@ -20,6 +20,11 @@ bootstrap (K7)
 
 실행: python reinforce/analyze.py
       python reinforce/analyze.py --tag b1_train_hold      # B1 (K14): outputs/reinforce/b1_train_hold/ 의 결과
+      python reinforce/analyze.py --tag b2_foot_det        # B2 (K15, K18): foot_det, f2b_fdet_post 포함
+
+방법 목록은 perclip npz 에 있는 것만 쓴다 (B2 방법은 --foot-det 로 계산한 결과에만 있음).
+bootstrap 쌍: reinforce.yaml bootstrap (primary vs baselines) + B2 방법이 있으면 b2.bootstrap 의 쌍.
+모든 쌍이 길이마다 같은 복원추출 표본을 쓴다 (기존 쌍의 값은 쌍을 더해도 바뀌지 않음).
 """
 from __future__ import annotations
 
@@ -35,10 +40,17 @@ sys.path.insert(0, str(ROOT))
 
 import numpy as np  # noqa: E402
 
-from reinforce.common import BODY_METHODS, FEET_ONLY, load_configs, out_dir  # noqa: E402
+from reinforce.common import B2_BODY, B2_FEET, BODY_METHODS, FEET_ONLY, load_configs, out_dir  # noqa: E402
 from src.evaluation.metrics import npss_reduce  # noqa: E402
 
-FOOT_METHODS = BODY_METHODS + FEET_ONLY
+# 표에 쓰는 순서 (npz 에 있는 것만): 전신 방법 (B2 는 f2b_pred_post 바로 뒤) → 발만 있는 방법
+_i = BODY_METHODS.index("f2b_pred_post") + 1
+ALL_METHODS = BODY_METHODS[:_i] + B2_BODY + BODY_METHODS[_i:] + FEET_ONLY + B2_FEET
+
+
+def present_methods(a: dict) -> list[str]:
+    """npz 하나 (a) 에 결과가 있는 방법 (ALL_METHODS 순서)."""
+    return [m for m in ALL_METHODS if f"{m}__foot_l2" in a]
 MAIN_COLS = ("L2P", "L2Q", "NPSS", "gpos_l2", "foot_l2", "foot_skate", "skate_ratio", "skate_ratio_v")
 
 
@@ -73,7 +85,7 @@ def method_value(a: dict, m: str, col: str) -> float:
 def main_table(pc, rcfg) -> list[dict]:
     rows = []
     for (s, t), a in pc.items():
-        for m in FOOT_METHODS:
+        for m in present_methods(a):
             r = {"set": s, "trans": t, "method": m}
             for c in MAIN_COLS:
                 r[c] = method_value(a, m, c)
@@ -159,7 +171,7 @@ def category_table(pc) -> list[dict]:
         for c in sorted(set(cats.tolist())):
             sel = cats == c
             row = {"set": s, "trans": t, "category": c, "n_clips": int(sel.sum())}
-            for m in FOOT_METHODS:
+            for m in present_methods(a):
                 l2p = a[f"{m}__L2P"][sel]
                 row[f"L2P__{m}"] = float(np.mean(l2p)) if not np.all(np.isnan(l2p)) else float("nan")
                 row[f"foot_l2__{m}"] = float(np.mean(a[f"{m}__foot_l2"][sel]))
@@ -188,9 +200,27 @@ def paired_values(a: dict, p: str, b: str, metric: str) -> tuple[np.ndarray, np.
     return d, np.ones_like(d)
 
 
+def bootstrap_pairs(rcfg: dict, a: dict) -> list[tuple[str, list[str]]]:
+    """[(주 방법, [기준선])]: reinforce.yaml bootstrap 한 쌍 + (B2 방법이 npz 에 있으면) b2.bootstrap."""
+    bc = rcfg["bootstrap"]
+    pairs = [(bc["primary"], list(bc["baselines"]))]
+    for p, bl in (rcfg.get("b2", {}).get("bootstrap") or {}).items():
+        if f"{p}__foot_l2" in a:
+            pairs.append((p, list(bl)))
+    return pairs
+
+
+def has_metric(a: dict, m: str, metric: str) -> bool:
+    """방법 m 에 지표 값이 있는가 (발만 있는 방법은 L2P/L2Q/NPSS 가 없음)."""
+    if metric == "NPSS":
+        return f"npss_emd__{m}" in a
+    v = a.get(f"{m}__{metric}")
+    return v is not None and not np.all(np.isnan(v))
+
+
 def bootstrap_table(pc, rcfg) -> list[dict]:
     bc = rcfg["bootstrap"]
-    B, p = int(bc["n"]), bc["primary"]
+    B = int(bc["n"])
     out = []
     for (s, t), a in pc.items():
         rng = np.random.default_rng(int(bc["seed"]))
@@ -201,23 +231,26 @@ def bootstrap_table(pc, rcfg) -> list[dict]:
         F = len(uf)
         fidx = np.array([uf.index(f) for f in files])
         cnt_f = rng.multinomial(F, np.full(F, 1.0 / F), size=B).astype(np.float64)
-        for base in bc["baselines"]:
-            for metric in bc["metrics"]:
-                num, den = paired_values(a, p, base, metric)
-                mean = float(num.sum() / den.sum())
-                boot = (cnt @ num.astype(np.float32)) / (cnt @ den.astype(np.float32))
-                lo, hi = np.percentile(boot, [2.5, 97.5])
-                num_f = np.bincount(fidx, weights=num, minlength=F)
-                den_f = np.bincount(fidx, weights=den, minlength=F)
-                boot_f = (cnt_f @ num_f) / (cnt_f @ den_f)
-                lo_f, hi_f = np.percentile(boot_f, [2.5, 97.5])
-                base_val = method_value(a, base, metric)
-                out.append({"set": s, "trans": t, "baseline": base, "metric": metric,
-                            "primary_value": method_value(a, p, metric), "baseline_value": base_val,
-                            "mean_diff": mean, "rel_diff": mean / base_val if base_val else float("nan"),
-                            "ci_lo": float(lo), "ci_hi": float(hi), "verdict": verdict(lo, hi),
-                            "ci_lo_file": float(lo_f), "ci_hi_file": float(hi_f), "verdict_file": verdict(lo_f, hi_f),
-                            "n_clips": int(N), "n_files": F})
+        for p, bases in bootstrap_pairs(rcfg, a):
+            for base in bases:
+                for metric in bc["metrics"]:
+                    if not (has_metric(a, p, metric) and has_metric(a, base, metric)):
+                        continue
+                    num, den = paired_values(a, p, base, metric)
+                    mean = float(num.sum() / den.sum())
+                    boot = (cnt @ num.astype(np.float32)) / (cnt @ den.astype(np.float32))
+                    lo, hi = np.percentile(boot, [2.5, 97.5])
+                    num_f = np.bincount(fidx, weights=num, minlength=F)
+                    den_f = np.bincount(fidx, weights=den, minlength=F)
+                    boot_f = (cnt_f @ num_f) / (cnt_f @ den_f)
+                    lo_f, hi_f = np.percentile(boot_f, [2.5, 97.5])
+                    base_val = method_value(a, base, metric)
+                    out.append({"set": s, "trans": t, "primary": p, "baseline": base, "metric": metric,
+                                "primary_value": method_value(a, p, metric), "baseline_value": base_val,
+                                "mean_diff": mean, "rel_diff": mean / base_val if base_val else float("nan"),
+                                "ci_lo": float(lo), "ci_hi": float(hi), "verdict": verdict(lo, hi),
+                                "ci_lo_file": float(lo_f), "ci_hi_file": float(hi_f), "verdict_file": verdict(lo_f, hi_f),
+                                "n_clips": int(N), "n_files": F})
     return out
 
 
@@ -273,25 +306,26 @@ def markdown(main_rows, chk, dec, cat, boot, rcfg) -> str:
                  f"{r['share_cen'] * 100:.0f} / {r['share_rel'] * 100:.0f} / {r['share_y'] * 100:.0f} % | "
                  f"{r['l2_contact1']:.2f} / {r['l2_contact0']:.2f} ({r['frac_contact1'] * 100:.0f} %) | "
                  f"{r['sse_share_contact1'] * 100:.0f} % | {r['l2_third0']:.2f} / {r['l2_third1']:.2f} / {r['l2_third2']:.2f} |")
-    L.append("\n## 4. paired bootstrap (K7): f2b_pred_post − 기준선\n")
-    L.append("| set | trans | baseline | metric | 주 방법 | 기준선 | 차이 (상대) | 클립 95 % CI | 판정 | 파일 95 % CI | 판정 |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append("\n## 4. paired bootstrap (K7): 주 방법 − 기준선\n")
+    L.append("| set | trans | primary | baseline | metric | 주 방법 | 기준선 | 차이 (상대) | 클립 95 % CI | 판정 | 파일 95 % CI | 판정 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in boot:
         nd = 2 if r["metric"].startswith("skate_ratio") or r["metric"] == "foot_l2" else 4
-        L.append(f"| {r['set']} | {r['trans']} | {r['baseline']} | {r['metric']} | {r['primary_value']:.{nd}f} | "
+        L.append(f"| {r['set']} | {r['trans']} | {r['primary']} | {r['baseline']} | {r['metric']} | {r['primary_value']:.{nd}f} | "
                  f"{r['baseline_value']:.{nd}f} | {r['mean_diff']:+.{nd}f} ({r['rel_diff'] * 100:+.1f} %) | "
                  f"[{r['ci_lo']:+.{nd}f}, {r['ci_hi']:+.{nd}f}] | {r['verdict']} | "
                  f"[{r['ci_lo_file']:+.{nd}f}, {r['ci_hi_file']:+.{nd}f}] | {r['verdict_file']} |")
     L.append("\n## 5. 동작별 (official trans 30)\n")
-    ms = ("off_two_stage", "two_stage", "ctx_post", "f2b_pred_post", "f2b_gt")
-    L.append("| category | n | " + " | ".join(f"L2P {m}" for m in ms) + " | " +
-             " | ".join(f"발 L2 {m}" for m in ("off_two_stage", "two_stage", "f2b_pred_post", "foot_only")) + " |")
-    L.append("|---|---|" + "---|" * (len(ms) + 4))
-    for r in cat:
-        if r["set"] == "official" and r["trans"] == 30:
-            L.append(f"| {r['category']} | {r['n_clips']} | " + " | ".join(fmt(r[f'L2P__{m}'], 3) for m in ms) + " | " +
-                     " | ".join(fmt(r[f'foot_l2__{m}'], 2) for m in ("off_two_stage", "two_stage", "f2b_pred_post",
-                                                                      "foot_only")) + " |")
+    c30 = [r for r in cat if r["set"] == "official" and r["trans"] == 30]
+    has_b2 = bool(c30) and "L2P__f2b_fdet_post" in c30[0]
+    ms = ("off_two_stage", "two_stage", "ctx_post", "f2b_pred_post") + (B2_BODY if has_b2 else ()) + ("f2b_gt",)
+    fs = ("off_two_stage", "two_stage", "f2b_pred_post") + (B2_BODY if has_b2 else ()) + ("foot_only",) + \
+        (B2_FEET if has_b2 else ())
+    L.append("| category | n | " + " | ".join(f"L2P {m}" for m in ms) + " | " + " | ".join(f"발 L2 {m}" for m in fs) + " |")
+    L.append("|---|---|" + "---|" * (len(ms) + len(fs)))
+    for r in c30:
+        L.append(f"| {r['category']} | {r['n_clips']} | " + " | ".join(fmt(r[f'L2P__{m}'], 3) for m in ms) + " | " +
+                 " | ".join(fmt(r[f'foot_l2__{m}'], 2) for m in fs) + " |")
     return "\n".join(L) + "\n"
 
 

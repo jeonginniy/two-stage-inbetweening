@@ -11,6 +11,7 @@ Detail Transformer (논문 3.4, `src/models/detail_transformer.py` 그대로) �
 | `model.py` | 설정 읽기, `build_foot_detail` (입력 152 → 발 위치 12 + 접촉 4) |
 | `train_utils.py` | `stage1_condition` (1 단계 → 발 조건), `foot_detail_forward` (손실 = 발 전용 모델과 같음), `validate` (2 단계와 1 단계 발 L2 를 같은 배치에서) |
 | `train_foot_detail.py` | 학습 스크립트 (`--run-name` 필수, 기존 결과 폴더 보호) |
+| `evaluate.py` | 평가용 불러오기 (`load_foot_detail_run`: 학습 때의 1 단계와 같은지 확인) 와 `foot_detail_cond` (1 단계 → 2 단계 → 발 조건 16). reinforce 평가가 씀 (K18) |
 
 ## 실행
 
@@ -20,8 +21,12 @@ python foot_detail/train_foot_detail.py --run-name fdet_smoke --max-iters 2000
 python foot_detail/train_foot_detail.py --run-name fdet_smoke --resume last --max-iters 3000
 # it    3000 ep   0 lr 1.05e-04 | loss 2.0567 pos 1.863cm contact 0.1941 | 31ms/it, VRAM 최대 535MB
 
-# 본 학습 (승인 뒤, 약 4.5 시간). 학습 중에는 experiments/foot_det 에 쓰지 않는다
-nohup python foot_detail/train_foot_detail.py --run-name foot_det > foot_det.out 2>&1 &
+# 본 학습 (2026-12-22 07:47 시작, 약 4.5 시간). 학습 중에는 experiments/foot_det 에 쓰지 않는다
+setsid nohup python foot_detail/train_foot_detail.py --env lab --run-name foot_det > foot_det.out 2>&1 < /dev/null &
+
+# 평가 (학습이 끝난 뒤, reinforce/README.md B2): foot_det, f2b_fdet_post 를 다른 방법과 같은 표로
+python reinforce/eval_all.py --body-window train_hold --foot-det    # → outputs/reinforce/b2_foot_det/perclip/
+python reinforce/analyze.py --tag b2_foot_det                        # → outputs/reinforce/b2_foot_det/tables/
 ```
 
 log.csv 의 `val30_foot_l2` (2 단계) 와 `val30_stage1_foot_l2` (같은 배치의 1 단계, 6.75 cm) 를 비교하면 된다.
@@ -32,5 +37,5 @@ best = `val30_loss` 최소. 학습 초반 (warmup 8000 전후) 에는 2 단계�
 
 ```bash
 pytest tests/test_foot_detail.py -q
-# 7 passed
+# 9 passed
 ```

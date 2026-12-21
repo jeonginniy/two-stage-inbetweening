@@ -9,6 +9,8 @@
 - target 뒤 프레임 (발 조건·전신) 은 출력에 영향이 없다 (그림 5b 마스크 → 창 길이와 무관, K12 문제 없음)
 - validate 가 2 단계와 1 단계 지표를 모두 낸다
 - 결과 폴더 보호 (check_run_dir): 새 폴더만 새로 학습, --resume 은 같은 단계·같은 1 단계일 때만
+- 평가 (foot_detail/evaluate.py, K18): 학습 때와 다른 1 단계·다른 종류의 run 은 불러오지 않는다,
+  foot_detail_cond 의 발 조건 = 학습 함수의 출력, 평가 창 (ctx + trans + 2) 과 학습 창 (42) 에서 같은 값
 
 실행: pytest tests/test_foot_detail.py -v
 """
@@ -23,6 +25,7 @@ import yaml
 from torch.utils.data import DataLoader
 
 from feet_to_body.data import COND_DIM, foot_condition
+from foot_detail.evaluate import foot_detail_cond, load_foot_detail_run
 from foot_detail.model import build_foot_detail
 from foot_detail.train_foot_detail import STAGE, check_run_dir
 from foot_detail.train_utils import foot_detail_forward, foot_losses, stage1_condition, validate
@@ -174,3 +177,64 @@ def test_check_run_dir(tmp_path):
     check_run_dir(run, "last", s1)                                               # 같은 단계·같은 1 단계: 허용
     with pytest.raises(ValueError):
         check_run_dir(run, "last", tmp_path / "other" / "best.pth")              # 1 단계가 다르면 거부
+
+
+def _save_fdet_run(tmp_path, layout, foot_norm, stage1_ckpt: Path, stage1_it: int, stage: str = STAGE) -> Path:
+    """작은 발 전용 Detail run 폴더 (config.yaml + best.pth) 를 만들고 best.pth 경로를 돌려준다."""
+    run = tmp_path / "fdet_run"
+    run.mkdir(exist_ok=True)
+    foot_norm.save(run / "foot_stats.npz")
+    torch.manual_seed(4)
+    model = build_foot_detail(TINY, layout)
+    cfg = {"stage": stage, "model": dict(TINY), "loss": dict(LOSS_W), "fake_data": False,
+           "stage1": {"ckpt": str(stage1_ckpt), "iteration": stage1_it}, "foot_stats": str(run / "foot_stats.npz")}
+    (run / "config.yaml").write_text(yaml.safe_dump(cfg))
+    torch.save({"model": model.state_dict(), "iteration": 7}, run / "best.pth")
+    return run / "best.pth"
+
+
+def _stage1_at(fake, path: Path, it: int) -> FootRun:
+    """fake 의 1 단계 모델을 체크포인트 경로·iteration 만 바꿔서 (불러오기 확인용)."""
+    s1 = fake[6]
+    return FootRun(s1.cfg, s1.model, s1.ctx_norm, s1.foot_norm, s1.loss_w, {"iteration": it}, path)
+
+
+def test_load_foot_detail_run_checks_stage1(tmp_path, fake):
+    _, _, layout, _, _, foot_norm, _ = fake
+    s1_path = tmp_path / "foot_only" / "best.pth"
+    ck = _save_fdet_run(tmp_path, layout, foot_norm, s1_path, 454000)
+    fd = load_foot_detail_run(ck, _stage1_at(fake, s1_path, 454000), layout, "cpu")
+    assert fd.ckpt["iteration"] == 7 and not fd.model.training
+    with pytest.raises(ValueError):                                              # 1 단계 iteration 이 다름
+        load_foot_detail_run(ck, _stage1_at(fake, s1_path, 410000), layout, "cpu")
+    with pytest.raises(ValueError):                                              # 1 단계 경로가 다름
+        load_foot_detail_run(ck, _stage1_at(fake, tmp_path / "foot_g22" / "best.pth", 454000), layout, "cpu")
+    ck2 = _save_fdet_run(tmp_path, layout, foot_norm, s1_path, 454000, stage="other")
+    with pytest.raises(ValueError):                                              # 발 전용 Detail run 이 아님
+        load_foot_detail_run(ck2, _stage1_at(fake, s1_path, 454000), layout, "cpu")
+
+
+def test_foot_detail_cond_matches_training_functions_and_window(tmp_path, fake):
+    """평가 조건 = [정규화한 발 위치 | 접촉 확률] (학습 함수 출력), transition 밖은 정답, 창 길이와 무관."""
+    _, _, layout, _, _, foot_norm, _ = fake
+    s1_path = tmp_path / "foot_only" / "best.pth"
+    stage1 = _stage1_at(fake, s1_path, 1)
+    fd = load_foot_detail_run(_save_fdet_run(tmp_path, layout, foot_norm, s1_path, 1), stage1, layout, "cpu")
+    fb = _fb(fake)                                                               # 창 42
+    spec = TransitionSpec(10, 25)
+    cond, feet = foot_detail_cond(fd, stage1, fb, spec, layout)
+    cond1, _ = stage1_condition(stage1, fb, spec, layout)
+    with torch.no_grad():
+        _, p_ref, c_ref = foot_detail_forward(fd.model, fb, cond1, spec, layout, foot_norm, LOSS_W)
+    assert torch.allclose(feet, p_ref) and torch.allclose(cond[..., FOOT_DIM:], c_ref)
+    assert torch.allclose(cond[..., :FOOT_DIM], foot_norm.normalize(p_ref), atol=1e-5)
+    outside = [*range(10), *range(25, 42)]
+    assert torch.allclose(cond[:, outside], foot_condition(fb)[:, outside], atol=1e-4)
+    # 평가 창 (ctx + trans + 2 = 27 프레임) 으로 자른 배치에서도 transition 값이 같다
+    data_cfg, skel, _, ds, ctx_norm, _, _ = fake
+    batch = next(iter(DataLoader(ds, batch_size=8, shuffle=False)))
+    cut = {k: (v[:, :27] if k in ("root_pos", "local_rot", "contacts") else v) for k, v in batch.items()}
+    fb27 = prepare_foot_batch(cut, skel, ctx_norm, foot_norm, data_cfg["context_len"])
+    cond27, feet27 = foot_detail_cond(fd, stage1, fb27, spec, layout)
+    s = spec.seq_slice
+    assert torch.allclose(feet27[:, s], feet[:, s], atol=1e-4) and torch.allclose(cond27[:, s], cond[:, s], atol=1e-5)

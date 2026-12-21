@@ -29,6 +29,17 @@ python reinforce/analyze.py --tag b1_train_hold           # → outputs/reinforc
 
 발 → 몸 세 방법 (`f2b_pred`, `f2b_pred_post`, `f2b_gt`) 만 바뀌고, 값은 `diag_short.py` 의 `train42_hold` 와 같아야 한다.
 
+### B2: 발 전용 Detail 평가 (K15, K18)
+
+`experiments/foot_det/best.pth` (`reinforce.yaml` `b2.ckpt`) 가 있어야 한다. B1 창 규칙과 함께만 쓴다.
+`foot_det` (발만) 과 `f2b_fdet_post` (그 발로 `feet_to_body_pred` 몸 모델 + 후처리) 가 더해지고,
+bootstrap 에 `b2.bootstrap` 의 쌍이 더해진다. 다른 방법 값은 B1 과 같아야 한다.
+
+```bash
+python reinforce/eval_all.py --body-window train_hold --foot-det   # → outputs/reinforce/b2_foot_det/perclip/
+python reinforce/analyze.py --tag b2_foot_det                       # → outputs/reinforce/b2_foot_det/tables/
+```
+
 ### 공식 Two-stage 내보내기 (3 번)
 
 공식 저장소 파일은 고치지 않는다. 새 스크립트는 clone 의 `ext/` 안에만 둔다 (CLAUDE.md 의 비교용 예외).

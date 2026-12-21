@@ -26,6 +26,8 @@
     python reinforce/eval_all.py                         # 전부
     python reinforce/eval_all.py --sets official --lengths 30
     python reinforce/eval_all.py --body-window train_hold     # B1 (K14) → outputs/reinforce/b1_train_hold/perclip/
+    python reinforce/eval_all.py --body-window train_hold --foot-det
+                                         # B2 (K15, K18): + foot_det, f2b_fdet_post → outputs/reinforce/b2_foot_det/perclip/
 """
 from __future__ import annotations
 
@@ -47,7 +49,7 @@ from torch.utils.data import DataLoader  # noqa: E402
 from eval_lengths import load_bench_stats  # noqa: E402  (L2P 통계: 기존 평가와 같은 캐시)
 from foot_only.evaluate import motion_name  # noqa: E402
 from reinforce.common import (  # noqa: E402
-    BODY_METHODS, BODY_WINDOWS, FEET_ONLY, DecompAccumulator, OfficialPreds, clip_metrics, load_configs, load_models, out_dir,
+    B2_BODY, B2_METHODS, BODY_METHODS, BODY_WINDOWS, FEET_ONLY, DecompAccumulator, OfficialPreds, clip_metrics, load_configs, load_models, out_dir,
     predict_batch, skate_cfg_frames,
 )
 from src.evaluation.inference import build_eval_dataset  # noqa: E402
@@ -64,20 +66,24 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--body-window", default="eval", choices=BODY_WINDOWS,
                     help="발 → 몸 모델 창 규칙 [K14]. eval = A 단계 (기본), train_hold = 학습 창 길이 + target 뒤 발 고정")
     ap.add_argument("--tag", default=None,
-                    help="결과를 outputs/reinforce/<tag>/ 에 저장 (기본: eval 이면 없음, train_hold 이면 b1_train_hold)")
+                    help="결과를 outputs/reinforce/<tag>/ 에 저장 "
+                         "(기본: eval 이면 없음, train_hold 이면 b1_train_hold, --foot-det 이면 reinforce.yaml b2.tag)")
+    ap.add_argument("--foot-det", action="store_true",
+                    help="B2 (K15, K18): 발 전용 Detail (reinforce.yaml b2.ckpt) 의 foot_det, f2b_fdet_post 도 계산. "
+                         "--body-window train_hold 가 필요")
     return ap.parse_args()
 
 
 @torch.no_grad()
 def eval_set_length(ds, set_name: str, trans: int, models, rcfg, mean, std, skate, f4_height: float,
-                    batch_size: int, body_window: str = "eval") -> tuple[dict, list, dict]:
+                    batch_size: int, body_window: str = "eval",
+                    methods=BODY_METHODS + FEET_ONLY) -> tuple[dict, list, dict]:
     """평가셋 하나 × 길이 하나. 출력: (npz 로 저장할 배열 dict, 분해 행 목록, 공식 예측 확인 오차)."""
     run = models.ctx
     off = OfficialPreds(rcfg, set_name, trans)
     if len(off) != len(ds):
         raise ValueError(f"공식 예측 {len(off)} 클립 ≠ 평가셋 {len(ds)} 클립 (clips.json 을 다시 만드세요)")
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=run.env["num_workers"])
-    methods = BODY_METHODS + FEET_ONLY
     acc: dict[str, list] = {}
     dec = DecompAccumulator()
     start = 0
@@ -113,13 +119,18 @@ def eval_set_length(ds, set_name: str, trans: int, models, rcfg, mean, std, skat
 def main() -> None:
     args = parse_args()
     rcfg, ecfg = load_configs()
-    tag = args.tag or (None if args.body_window == "eval" else f"b1_{args.body_window}")
+    if args.foot_det and args.body_window != "train_hold":
+        raise ValueError("--foot-det 는 K15 에 따라 --body-window train_hold 와 함께 씁니다.")
+    tag = args.tag or (rcfg["b2"]["tag"] if args.foot_det else
+                       (None if args.body_window == "eval" else f"b1_{args.body_window}"))
     if tag:                                                       # A 단계 결과 (outputs/reinforce/perclip) 는 그대로 둔다
         rcfg["out_dir"] = f"{rcfg['out_dir']}/{tag}"
     if args.env:
         import os
         os.environ["TSI_ENV"] = args.env
-    models = load_models(rcfg, args.device)
+    models = load_models(rcfg, args.device, foot_det=args.foot_det)
+    methods = BODY_METHODS + FEET_ONLY + (B2_METHODS if args.foot_det else ())
+    body_methods = BODY_METHODS + (B2_BODY if args.foot_det else ())
     run = models.ctx
     mean, std = load_bench_stats(run, ecfg)
     skate = skate_cfg_frames(rcfg, float(run.data_cfg["fps"]))
@@ -127,7 +138,7 @@ def main() -> None:
     bs = int(args.batch_size or rcfg["batch_size"])
     od = out_dir(rcfg) / "perclip"
     od.mkdir(parents=True, exist_ok=True)
-    info = {"models": models.describe(), "body_window": args.body_window, "tag": tag, "skate_ratio": skate, "f4_height_cm": f4_height, "batch_size": bs,
+    info = {"models": models.describe(), "body_window": args.body_window, "tag": tag, "methods": list(methods), "skate_ratio": skate, "f4_height_cm": f4_height, "batch_size": bs,
             "official_check": {}, "time": datetime.now().isoformat(timespec="seconds")}
     print("모델:", json.dumps(info["models"], ensure_ascii=False))
     print("미끄러짐 비율 설정 (K8):", skate)
@@ -145,7 +156,7 @@ def main() -> None:
                 raise ValueError(f"{set_name} trans {trans} 는 reinforce.yaml 에 없습니다 (공식 예측이 없음).")
             tic = time.time()
             arrs, rows, chk = eval_set_length(ds, set_name, trans, models, rcfg, mean, std, skate, f4_height, bs,
-                                              args.body_window)
+                                              args.body_window, methods)
             arrs["clip_file"] = np.array(files)
             arrs["clip_start"] = np.array(starts, dtype=np.int64)
             arrs["clip_category"] = np.array(cats)
@@ -153,7 +164,7 @@ def main() -> None:
             with open(od / f"{set_name}_t{trans}_decomp.json", "w", encoding="utf-8") as f:
                 json.dump(rows, f)
             info["official_check"][f"{set_name}_t{trans}"] = chk
-            msg = ", ".join(f"{m} {np.nanmean(arrs[f'{m}__L2P']):.4f}" for m in BODY_METHODS)
+            msg = ", ".join(f"{m} {np.nanmean(arrs[f'{m}__L2P']):.4f}" for m in body_methods)
             print(f"[{set_name} t {trans:3d}] {len(ds)} 클립, {time.time() - tic:.0f}초 | L2P {msg} | "
                   f"공식 확인 최대오차 {chk}", flush=True)
     with open(od / "run_info.json", "w", encoding="utf-8") as f:

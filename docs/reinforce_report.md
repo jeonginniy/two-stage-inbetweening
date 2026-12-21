@@ -360,6 +360,9 @@ bootstrap (B1, 발 → 몸 예측 발 + 후처리 − 기준선, 클립 95 % CI;
 초반에 1 단계보다 나쁜 것은 예상한 모양이다. det_base 도 같은 시점에 자기 Context 보다 훨씬 나빴다:
 val trans 30 위치 오차 2k 12.46, 20k 6.78, 100k 6.41 cm (Context 6.36).
 
+본 학습 `experiments/foot_det` 은 2026-12-22 07:47 에 시작했다 (K18). 평가 코드 (`eval_all.py --foot-det`) 는
+시험 학습 체크포인트로 미리 확인했다: 기존 방법 값은 B1 과 같고, 평가 경로와 학습 경로의 발 오차가 같다.
+
 **위험**: det_base 는 끝까지 학습해도 자기 Context 대비 위치 오차를 6.36 → 6.20 cm (−2.5 %) 만 줄였다 (G15·G16·G18, 원인 미해결).
 같은 구조의 발 전용 Detail 도 이득이 작을 수 있다. 목표 5.2 cm 는 1 단계 대비 −23 % 이고, 이는 공식 Detail 이 발 오차를 줄인 폭 (−20 %) 보다도 크다.
 
@@ -395,7 +398,7 @@ val trans 30 위치 오차 2k 12.46, 20k 6.78, 100k 6.41 cm (Context 6.36).
 
 **다음 단계**:
 1. 몸 모델 창 길이 수정: 완료 (B1, 학습 없음). trans 5·15 가 좋아졌지만 공식보다는 여전히 나쁘다.
-2. 발 전용 Detail 단계로 발 오차를 6.1 cm (공식과 동률) → 5.2 cm 목표로 낮추기: 시험 학습 완료, 본 학습 (약 4.5 시간) 대기. 우리 Detail 구현이 위치 오차를 2.5 % 만 줄였던 점이 위험이다.
+2. 발 전용 Detail 단계로 발 오차를 6.1 cm (공식과 동률) → 5.2 cm 목표로 낮추기: 시험 학습 완료, 본 학습 진행 중 (2026-12-22 시작, 약 4.5 시간, K18). 우리 Detail 구현이 위치 오차를 2.5 % 만 줄였던 점이 위험이다.
 3. 또는 주장을 "발자국 제어가 가능한 in-betweening" (정답 발 조건 0.652) 으로 바꾸기.
 
 ---
@@ -413,9 +416,11 @@ python reinforce/diag_short.py          # A6 진단 → outputs/reinforce/diag_s
 python reinforce/eval_all.py --body-window train_hold    # B1 → outputs/reinforce/b1_train_hold/perclip/ (약 1.5 분)
 python reinforce/analyze.py --tag b1_train_hold          # B1 표 → outputs/reinforce/b1_train_hold/tables/
 python foot_detail/train_foot_detail.py --run-name fdet_smoke --max-iters 2000    # B2 시험 학습 (foot_detail/README.md)
-pytest                                  # 150 passed, 4 skipped
+python reinforce/eval_all.py --body-window train_hold --foot-det    # B2 평가 (foot_det 학습 뒤) → outputs/reinforce/b2_foot_det/
+python reinforce/analyze.py --tag b2_foot_det
+pytest                                  # 152 passed, 4 skipped
 ```
 
-- 설계: `docs/assumptions.md` K1–K9, K14–K15. 결과 요약: K10–K13, K16–K17.
+- 설계: `docs/assumptions.md` K1–K9, K14–K15, K18. 결과 요약: K10–K13, K16–K17.
 - 자동 생성 표 (모든 지표·길이·기준선): `outputs/reinforce/tables/{tables.md, main.csv, decomp.csv, category.csv, bootstrap.csv, readme_check.csv}`.
 - 공식 실행 기록: `~/projects/motion_inbetweening/ext/RUNBOOK_ko.md` §12, 로그 `ext/logs/reinforce_export.log`.

@@ -33,6 +33,8 @@ methods:
   interp: "SLERP"
   foot_only: "Foot-only feet"
   foot_g22: "Foot-only feet (trained 5–40)"
+  f2b_fdet_post: "Feet→body (foot-Detail feet) + post"   # B2 만 (eval_all.py --foot-det)
+  foot_det: "Foot-Detail feet"                          # B2 만
 
 # 발만 있는 방법 (전신 지표 없음, 발 지표만)
 feet_only_methods: [foot_only, foot_g22]
@@ -62,6 +64,14 @@ bootstrap:
   primary: f2b_pred_post
   baselines: [off_two_stage, two_stage, ctx_post, off_ctx_post]
   metrics: [L2P, L2Q, NPSS, foot_l2, foot_skate, skate_ratio]
+
+# B2 발 전용 Detail 평가 [결정 K15, K18] (eval_all.py --body-window train_hold --foot-det → outputs/reinforce/b2_foot_det/)
+b2:
+  ckpt: experiments/foot_det/best.pth   # 1 단계 = ckpts.foot (학습 때 쓴 것과 같아야 함, 다르면 에러)
+  tag: b2_foot_det
+  bootstrap:                            # 주 방법: [기준선] (같은 표본, K7 과 같은 방식). 발만 있는 방법은 발 지표만
+    f2b_fdet_post: [off_two_stage, two_stage, ctx_post, off_ctx_post, f2b_pred_post]
+    foot_det: [off_two_stage, two_stage, foot_only, f2b_pred_post]
 
 # 짧은 구간 이상 진단 [결정 K9]
 diag_short:

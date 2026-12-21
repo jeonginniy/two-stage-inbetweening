@@ -11,6 +11,8 @@
     off = OfficialPreds(rcfg, ecfg, set_name, trans)  # 공식 Context / Two-stage 예측 (A1, K3)
     preds = predict_batch(batch, idx, trans, models, off)    # 방법별 (B, L, D) 전신 / (B, L, 4, 3) 발
     preds = predict_batch(..., body_window="train_hold")      # B1 (K14): 발 → 몸 을 학습 창 길이로 채워 실행
+    models = load_models(rcfg, device, foot_det=True)          # B2 (K15, K18): 발 전용 Detail 도 불러옴
+    preds = predict_batch(..., methods=BODY_METHODS + FEET_ONLY + B2_METHODS, body_window="train_hold")
     per_clip = clip_metrics(...)                      # L2P, L2Q, 발 L2, 미끄러짐, 분해 (클립별)
 
 좌표: 모두 학습용 정렬 좌표 (마지막 context 프레임 루트 XZ = 0, +X 방향, Y 위, cm).
@@ -29,6 +31,7 @@ from torch import Tensor
 from feet_to_body.data import foot_condition
 from feet_to_body.evaluate import BodyRun, check_same_stats, load_body_run, predict_bodies, predicted_cond
 from feet_to_body.train_utils import run_body_model
+from foot_detail.evaluate import FootDetailRun, foot_detail_cond, load_foot_detail_run
 from foot_only.data import FOOT_DIM, FOOT_JOINT_NAMES, N_FOOT, FootBatch, foot_indices
 from foot_only.evaluate import FootRun, load_foot_run
 from src.config import load_named_config, resolve_path
@@ -50,6 +53,10 @@ FEET_ONLY = ("foot_only", "foot_g22")
 TOE_IN_FEET = (1, 3)        # FOOT_JOINT_NAMES 안 LeftToe, RightToe 의 위치
 BODY_WINDOWS = ("eval", "train_hold")   # 발 → 몸 모델 창 규칙 [결정 K14]. eval = A 단계 (기존)
 F2B_NAMES = {"f2b_pred": "body_pred", "f2b_pred_post": "body_pred_post"}
+# B2 [결정 K15, K18]: 발 전용 Detail 의 발 (발만) 과, 그 발을 조건으로 한 발 → 몸 (feet_to_body_pred, K14 창 규칙 + 후처리)
+B2_BODY = ("f2b_fdet_post",)
+B2_FEET = ("foot_det",)
+B2_METHODS = B2_BODY + B2_FEET
 
 
 def load_configs() -> tuple[dict, dict]:
@@ -70,18 +77,24 @@ class Models:
     body_gt: BodyRun        # feet_to_body/best (정답 발로 학습)
     foot: FootRun           # foot_only/best (f2b_pred* 의 발)
     foot_g22: FootRun       # foot_g22/best (발 지표만)
+    foot_det: FootDetailRun | None = None   # B2: foot_det/best (1 단계 = foot). load_models(foot_det=True) 일 때만
 
     def describe(self) -> dict:
         """run_info 용: 체크포인트 경로와 iteration."""
         out = {}
-        for k in ("ctx", "det", "body_pred", "body_gt", "foot", "foot_g22"):
+        for k in ("ctx", "det", "body_pred", "body_gt", "foot", "foot_g22", "foot_det"):
             r = getattr(self, k)
-            out[k] = {"ckpt": str(r.ckpt_path), "iteration": int(r.ckpt["iteration"])}
+            if r is not None:
+                out[k] = {"ckpt": str(r.ckpt_path), "iteration": int(r.ckpt["iteration"])}
         return out
 
 
-def load_models(rcfg: dict, device: str | None = None) -> Models:
-    """reinforce.yaml 의 ckpts → Models. 정규화 통계가 서로 같은지 확인한다 (같은 정답 창을 공유하기 위한 조건)."""
+def load_models(rcfg: dict, device: str | None = None, foot_det: bool = False) -> Models:
+    """reinforce.yaml 의 ckpts → Models. 정규화 통계가 서로 같은지 확인한다 (같은 정답 창을 공유하기 위한 조건).
+
+    foot_det=True (B2): reinforce.yaml b2.ckpt 의 발 전용 Detail 도 불러온다. 학습 때의 1 단계가
+    ckpts.foot (f2b_pred* 의 발과 같은 모델) 와 다르면 ValueError (foot_detail.evaluate.check_stage1).
+    """
     c = rcfg["ckpts"]
     ctx = load_run(c["ctx"], device=device)
     det = load_detail(c["detail"], ctx)
@@ -92,7 +105,8 @@ def load_models(rcfg: dict, device: str | None = None) -> Models:
     check_same_stats(body_pred, ctx, foot)
     check_same_stats(body_gt, ctx, foot)
     check_same_stats(body_gt, ctx, foot_g22)
-    return Models(ctx, det, body_pred, body_gt, foot, foot_g22)
+    fdet = load_foot_detail_run(rcfg["b2"]["ckpt"], foot, ctx.layout, ctx.device) if foot_det else None
+    return Models(ctx, det, body_pred, body_gt, foot, foot_g22, fdet)
 
 
 # -----------------------------------------------------------------------------
@@ -251,11 +265,19 @@ def predict_batch(batch: dict, idx: slice, trans: int, models: Models, off: Offi
         f2b_gt  : predict_bodies (body_gt, 정답 발)
         off_*   : OfficialPreds.x_raw
     발 전용:  foot_only = f2b_pred 에 조건으로 준 발 (foot_only/best 예측), foot_g22 = predicted_cond(foot_g22)
+    B2 (K15, K18, body_window="train_hold" 에서만):
+        foot_det      : 발 전용 Detail 의 발 (foot_detail.evaluate.foot_detail_cond, 1 단계 = models.foot)
+        f2b_fdet_post : body_pred 몸 모델 (재학습 없음) 에 foot_det 의 발 조건 → run_body_window → 후처리 (식 23)
     body_window (K14): "eval" = A 단계 그대로. "train_hold" = 발 → 몸 세 방법만 run_body_window 로 다시 계산
                        (나머지 방법은 창과 무관하므로 같은 값)
     """
     if body_window not in BODY_WINDOWS:
         raise ValueError(f"body_window 는 {BODY_WINDOWS} 중 하나: {body_window!r}")
+    want_b2 = [m for m in B2_METHODS if m in methods]
+    if want_b2 and body_window != "train_hold":
+        raise ValueError(f"{want_b2} 는 K15 에 따라 body_window='train_hold' 로만 계산합니다.")
+    if want_b2 and models.foot_det is None:
+        raise ValueError("발 전용 Detail 이 없습니다 (load_models(..., foot_det=True)).")
     run = models.ctx
     m1 = [m for m in ("ctx_post", "two_stage", "interp") if m in methods]
     want_pred = [m for m in ("f2b_pred", "f2b_pred_post") if m in methods]
@@ -290,6 +312,12 @@ def predict_batch(batch: dict, idx: slice, trans: int, models: Models, off: Offi
         if "f2b_gt" in methods:
             y = run_body_window(models.body_gt, pb.x_gt, foot_condition(fb), spec, run.layout, body_window)
             x_raw["f2b_gt"] = run.norm.denormalize(y)
+        feet_det = None
+        if want_b2:                                             # B2: 발 전용 Detail 의 발 (창과 무관, key mask)
+            cond_d, feet_det = foot_detail_cond(models.foot_det, models.foot, fb, spec, run.layout)
+            if "f2b_fdet_post" in methods:
+                y = run_body_window(models.body_pred, pb.x_gt, cond_d, spec, run.layout, body_window)
+                x_raw["f2b_fdet_post"] = run.norm.denormalize(postprocess(y, pb.x_gt, spec))   # 식 23
     for m in ("off_two_stage", "off_ctx_post"):
         if m in methods:
             x_raw[m] = off.x_raw(m, idx, pb.x_gt_raw, run.ctx, run.layout.dim)
@@ -304,6 +332,8 @@ def predict_batch(batch: dict, idx: slice, trans: int, models: Models, off: Offi
     B = gpos_gt.shape[0]
     if "foot_only" in methods:
         feet["foot_only"] = feet_pred.reshape(B, L, N_FOOT, 3)
+    if "foot_det" in methods:
+        feet["foot_det"] = feet_det.reshape(B, L, N_FOOT, 3)
     if "foot_g22" in methods:
         fb = foot_batch(pb, batch, L, models)
         feet["foot_g22"] = predicted_cond(models.foot_g22, fb, spec, run.layout)[1].reshape(B, L, N_FOOT, 3)
