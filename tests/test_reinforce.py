@@ -1,0 +1,213 @@
+"""
+발 → 몸 보강 (reinforce/, docs/assumptions.md K 절) 의 데이터 없는 테스트
+=======================================================================
+
+확인하는 것
+    1) box_filter_1d 가 scipy.ndimage.uniform_filter1d(mode='constant', origin=0) 정의와 같다 (scipy 없이 반복문 기준 구현)
+    2) skating_ratio_per_clip 이 GMD/CondMDI calculate_skating_ratio 를 반복문으로 옮긴 기준 구현과 같다 (K8)
+    3) foot_error_parts 의 분해가 정확하다: 프레임마다 mean_j ‖e_xz‖² = ‖ē_xz‖² + mean_j ‖e_xz − ē_xz‖² (K4)
+    4) thirds, hold_after_target, DecompAccumulator, skate_cfg_frames
+    5) bootstrap 보조 함수: 복원추출 횟수 행 합 = n, NPSS paired 값의 전체 표본 값 = npss_reduce 차이 (K7)
+    6) OfficialPreds.x_raw: 경계·정답이 맞으면 transition 만 바꾸고, 다르면 ValueError (K3)
+
+실행: pytest tests/test_reinforce.py -v
+"""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+from reinforce.analyze import boot_counts, paired_values, verdict
+from reinforce.common import (
+    DecompAccumulator,
+    OfficialPreds,
+    foot_error_parts,
+    hold_after_target,
+    skate_cfg_frames,
+    thirds,
+)
+from src.data.representation import encode_pose
+from src.evaluation.metrics import box_filter_1d, npss_reduce, skating_ratio_per_clip
+from tests.helpers import random_rotations
+
+
+# -----------------------------------------------------------------------------
+# 기준 구현 (scipy·GMD 를 반복문으로)
+# -----------------------------------------------------------------------------
+def uniform_filter1d_ref(x: np.ndarray, size: int) -> np.ndarray:
+    """scipy.ndimage.uniform_filter1d(x, size, axis=-1, mode='constant', cval=0, origin=0) 의 정의 그대로.
+
+    출력 i = 입력 [i − size//2, i − size//2 + size − 1] 의 평균 (밖은 0).
+    """
+    n = x.shape[-1]
+    out = np.zeros_like(x, dtype=np.float64)
+    for i in range(n):
+        acc = 0.0
+        for k in range(i - size // 2, i - size // 2 + size):
+            if 0 <= k < n:
+                acc = acc + x[..., k]
+        out[..., i] = acc / size
+    return out
+
+
+def gmd_skating_ratio_ref(motions: np.ndarray, fps: float = 20.0, thresh_height: float = 0.05,
+                          thresh_vel: float = 0.50, avg_window: int = 5) -> np.ndarray:
+    """GMD calculate_skating_ratio 의 계산 (motions (bs, 2, 3, T), 발 2 개만 넣음)."""
+    verts_feet = motions
+    vel = np.linalg.norm(verts_feet[:, :, [0, 2], 1:] - verts_feet[:, :, [0, 2], :-1], axis=2) * fps
+    vel_avg = uniform_filter1d_ref(vel, avg_window)
+    h = verts_feet[:, :, 1, :]
+    contact = np.logical_and(h[:, :, :-1] < thresh_height, h[:, :, 1:] < thresh_height)
+    skating = np.logical_and(contact, vel > thresh_vel)
+    skating = np.logical_and(skating, vel_avg > thresh_vel)
+    skating = np.logical_or(skating[:, 0, :], skating[:, 1, :])
+    return np.sum(skating, axis=1) / skating.shape[1]
+
+
+# -----------------------------------------------------------------------------
+# 1–2) 필터, 미끄러짐 비율
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize("size", [4, 5, 7])
+def test_box_filter_matches_scipy_definition(size):
+    x = torch.rand(3, 23, 2, dtype=torch.float64)
+    got = box_filter_1d(x, size).numpy()
+    ref = uniform_filter1d_ref(x.transpose(1, 2).numpy(), size).transpose(0, 2, 1)
+    assert np.allclose(got, ref, atol=1e-12)
+
+
+def test_skating_ratio_matches_gmd_reference():
+    """발 2 개가 낮게 미끄러지는 무작위 동작 (m, 20 fps) → GMD 기준 구현 vs 내 함수 (cm, 프레임당 문턱)."""
+    g = torch.Generator().manual_seed(0)
+    B, T = 16, 40
+    pos = torch.zeros(B, T, 2, 3, dtype=torch.float64)
+    steps = torch.rand(B, T, 2, 2, generator=g, dtype=torch.float64) * 0.05          # 프레임당 0–5 cm (m 단위)
+    pos[..., [0, 2]] = steps.cumsum(dim=1)
+    pos[..., 1] = torch.rand(B, T, 2, generator=g, dtype=torch.float64) * 0.08        # 높이 0–8 cm
+    ref = gmd_skating_ratio_ref(pos.permute(0, 2, 3, 1).numpy())
+    got = skating_ratio_per_clip(pos * 100.0, [0, 1], slice(1, T), height_cm=5.0,
+                                 speed_cm_per_frame=0.5 * 100.0 / 20.0, window=5).numpy()
+    assert np.allclose(got, ref)
+    assert 0.0 < ref.mean() < 1.0                                                     # 테스트가 의미 있는 범위
+
+
+def test_skating_ratio_counts_only_transition_pairs():
+    """frames [s, e) 밖의 미끄러짐은 세지 않는다 (끝 프레임이 transition 인 쌍만)."""
+    T = 20
+    pos = torch.zeros(1, T, 1, 3)
+    pos[0, 3:, 0, 0] = torch.arange(T - 3, dtype=torch.float32) * 10.0              # 프레임 3 부터 계속 미끄러짐
+    r_in = skating_ratio_per_clip(pos, [0], slice(10, 15), window=1, speed_cm_per_frame=1.0)
+    r_half = skating_ratio_per_clip(pos, [0], slice(3, 5), window=1, speed_cm_per_frame=1.0)
+    r_out = skating_ratio_per_clip(pos, [0], slice(1, 3), window=1, speed_cm_per_frame=1.0)
+    # slice(3, 5) → 쌍 (2→3) 정지, (3→4) 미끄러짐 → 0.5.  slice(1, 3) → 쌍 (0→1), (1→2) 모두 정지 → 0
+    assert float(r_in) == 1.0 and float(r_half) == 0.5 and float(r_out) == 0.0
+
+
+def test_skate_cfg_frames_30fps():
+    rcfg = {"skate_ratio": {"height_cm": 5.0, "speed_cm_s": 50.0, "window_s": 0.25,
+                            "variant": {"speed_cm_per_frame": 2.5, "window": 5}}}
+    c = skate_cfg_frames(rcfg, 30.0)
+    assert c["main"]["window"] == 7 and abs(c["main"]["speed_cm_per_frame"] - 5 / 3) < 1e-12
+    assert c["variant"] == {"height_cm": 5.0, "speed_cm_per_frame": 2.5, "window": 5}
+    assert skate_cfg_frames(rcfg, 20.0)["main"]["window"] == 5                       # GMD 원래 fps 면 5 프레임
+
+
+# -----------------------------------------------------------------------------
+# 3–4) 발 오차 분해
+# -----------------------------------------------------------------------------
+def test_foot_error_parts_exact_decomposition():
+    g = torch.Generator().manual_seed(1)
+    B, L = 4, 20
+    fp, fg = torch.randn(B, L, 4, 3, generator=g), torch.randn(B, L, 4, 3, generator=g)
+    rp, rg = torch.randn(B, L, 3, generator=g), torch.randn(B, L, 3, generator=g)
+    s = slice(5, 15)
+    p = foot_error_parts(fp, fg, s, rp, rg)
+    assert p["l2"].shape == (B, 10, 4)
+    lhs = p["sq_xz"].mean(-1)
+    rhs = p["sq_cen"].mean(-1) + p["sq_rel_cen"].mean(-1)
+    assert torch.allclose(lhs, rhs, atol=1e-5)
+    assert torch.allclose(p["sq_l2"], p["sq_xz"] + p["sq_y"], atol=1e-5)
+    e = fp[:, s] - fg[:, s]
+    assert torch.allclose(p["cen"][..., 0], e[..., [0, 2]].mean(2).norm(dim=-1), atol=1e-6)
+    er = (rp[:, s] - rg[:, s])[..., [0, 2]]
+    assert torch.allclose(p["root"][..., 2], er.norm(dim=-1), atol=1e-6)
+    q = foot_error_parts(fp, fg, s)                                                  # 루트 없음 (발 전용 모델)
+    assert torch.isnan(q["root"]).all() and torch.isnan(q["sq_rel_root"]).all()
+
+
+def test_thirds():
+    assert thirds(5).tolist() == [0, 0, 1, 1, 2]
+    assert torch.bincount(thirds(30)).tolist() == [10, 10, 10]
+
+
+def test_decomp_accumulator_counts():
+    g = torch.Generator().manual_seed(2)
+    B, n = 3, 7
+    parts = foot_error_parts(torch.randn(B, n + 2, 4, 3, generator=g), torch.randn(B, n + 2, 4, 3, generator=g),
+                             slice(1, n + 1))
+    contact = torch.rand(B, n, 4, generator=g) > 0.5
+    acc = DecompAccumulator()
+    acc.add("m", parts, contact)
+    rows = acc.rows()
+    assert sum(r["n"] for r in rows) == B * n * 4
+    assert abs(sum(r["l2"] for r in rows) - float(parts["l2"].double().sum())) < 1e-6
+    assert sum(r["n"] for r in rows if r["contact"] == 1) == int(contact.sum())
+
+
+def test_hold_after_target():
+    cond = torch.arange(2 * 8 * 3, dtype=torch.float32).reshape(2, 8, 3)
+    out = hold_after_target(cond, 4)
+    assert torch.equal(out[:, :5], cond[:, :5])
+    assert torch.equal(out[:, 5:], cond[:, 4:5].expand(2, 3, 3))
+    assert not torch.equal(out, cond)
+
+
+# -----------------------------------------------------------------------------
+# 5) bootstrap 보조
+# -----------------------------------------------------------------------------
+def test_bootstrap_helpers():
+    rng = np.random.default_rng(0)
+    cnt = boot_counts(50, 200, rng)
+    assert cnt.shape == (200, 50) and np.all(cnt.sum(1) == 50)
+    N, D = 30, 8
+    a = {"npss_emd__p": rng.random((N, D)), "npss_emd__b": rng.random((N, D)), "npss_w": rng.random((N, D)),
+         "p__L2P": rng.random(N), "b__L2P": rng.random(N)}
+    num, den = paired_values(a, "p", "b", "NPSS")
+    full = npss_reduce(a["npss_emd__p"], a["npss_w"]) - npss_reduce(a["npss_emd__b"], a["npss_w"])
+    assert abs(num.sum() / den.sum() - full) < 1e-12
+    num, den = paired_values(a, "p", "b", "L2P")
+    assert np.allclose(num, a["p__L2P"] - a["b__L2P"]) and np.all(den == 1)
+    assert verdict(-2, -1) == "better" and verdict(1, 2) == "worse" and verdict(-1, 1) == "unclear"
+
+
+# -----------------------------------------------------------------------------
+# 6) 공식 예측 끼워 넣기
+# -----------------------------------------------------------------------------
+def _fake_official(tmp_path, root, rot, trans, ctx, pred_root, pred_rot):
+    np.savez(tmp_path / f"official_t{trans}.npz",
+             gt_root=root[:, ctx - 1:ctx + trans + 1].numpy(), gt_rot=rot[:, ctx - 1:ctx + trans + 1].numpy(),
+             det_root=pred_root.numpy(), det_rot=pred_rot.numpy(), ctx_root=pred_root.numpy(), ctx_rot=pred_rot.numpy())
+    return {"official": {"pred_dir": str(tmp_path), "tol_root_cm": 1e-3, "tol_rot": 1e-4}}
+
+
+def test_official_preds_x_raw(tmp_path):
+    B, ctx, trans, J = 3, 10, 5, 22
+    L = ctx + trans + 2
+    rot = random_rotations((B, L, J), seed=3)
+    root = torch.randn(B, L, 3)
+    x_gt = encode_pose(root, rot)
+    pr_root = root[:, ctx - 1:ctx + trans + 1].clone()
+    pr_rot = rot[:, ctx - 1:ctx + trans + 1].clone()
+    pr_root[:, 1:-1] += 5.0                                                          # transition 만 다르게
+    pr_rot[:, 1:-1] = random_rotations((B, trans, J), seed=4)
+    rcfg = _fake_official(tmp_path, root, rot, trans, ctx, pr_root, pr_rot)
+    off = OfficialPreds(rcfg, "official", trans)
+    assert len(off) == B
+    x = off.x_raw("off_two_stage", slice(0, B), x_gt, ctx, x_gt.shape[-1])
+    assert torch.equal(x[:, :ctx], x_gt[:, :ctx]) and torch.equal(x[:, ctx + trans:], x_gt[:, ctx + trans:])
+    assert torch.allclose(x[:, ctx:ctx + trans], encode_pose(pr_root[:, 1:-1], pr_rot[:, 1:-1]))
+    bad = pr_root.clone()
+    bad[:, 0] += 1.0                                                                 # 경계 프레임이 다름 → 에러
+    off_bad = OfficialPreds(_fake_official(tmp_path, root, rot, trans, ctx, bad, pr_rot), "official", trans)
+    with pytest.raises(ValueError):
+        off_bad.x_raw("off_two_stage", slice(0, B), x_gt, ctx, x_gt.shape[-1])

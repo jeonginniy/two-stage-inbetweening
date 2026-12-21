@@ -1,0 +1,73 @@
+# =============================================================================
+# 발 → 몸 연구 보강 평가 설정 (브랜치 feat/reinforce, docs/assumptions.md K 절)
+# -----------------------------------------------------------------------------
+# - 사용처: reinforce/*.py (load_named_config("eval", "reinforce"))
+# - 평가셋 정의 (official 2232 클립 / long 2151 클립), L2P 통계, 발 미끄러짐 (F4) 은
+#   configs/eval/lengths.yaml 을 그대로 쓴다 (기존 평가와 같은 조건).
+# - 값의 출처: [결정 Kx] = docs/assumptions.md K 절, 결과를 보기 전에 정한 값
+# =============================================================================
+
+# 평가할 길이 [결정 K2]. official = 공식 벤치마크 (window 65 → trans ≤ 53), long = window 312 (같은 시작 프레임)
+lengths:
+  official: [5, 15, 30, 40, 45]
+  long: [60, 90]
+
+# 체크포인트 [결정 K1] (모두 각 run 의 best.pth, 벤치마크를 보고 고르지 않음)
+ckpts:
+  ctx: experiments/ctx_base/best.pth                 # 338000
+  detail: experiments/det_cont/best.pth              # 978000, Context = ctx_base/best
+  body_pred: experiments/feet_to_body_pred/best.pth  # 152000, 예측 발로 학습한 발 → 몸 (I8–I10)
+  body_gt: experiments/feet_to_body/best.pth         # 164000, 정답 발로 학습한 발 → 몸 (I6)
+  foot: experiments/foot_only/best.pth               # 454000, f2b_pred* 의 발
+  foot_g22: experiments/foot_g22/best.pth            # 410000, 학습 길이 5–40 (G22), 발 지표만
+
+# 방법 [결정 K1]. 이름: 설명
+methods:
+  off_two_stage: "Official Two-stage (Context+post → Detail)"
+  off_ctx_post: "Official Context + post"
+  two_stage: "Ours Two-stage (ctx_base → det_cont)"
+  ctx_post: "Ours Context + post"
+  f2b_pred_post: "Feet→body (predicted feet) + post"
+  f2b_pred: "Feet→body (predicted feet)"
+  f2b_gt: "Feet→body (GT feet, upper bound)"
+  interp: "SLERP"
+  foot_only: "Foot-only feet"
+  foot_g22: "Foot-only feet (trained 5–40)"
+
+# 발만 있는 방법 (전신 지표 없음, 발 지표만)
+feet_only_methods: [foot_only, foot_g22]
+
+# 공식 기준선 [결정 K3]
+official:
+  clips_json: outputs/reinforce/clips.json          # reinforce/export_clips.py 가 만든다 (공식 clone 으로 복사해서 씀)
+  pred_dir: outputs/reinforce/official_preds        # 공식 clone ext/reinforce/out/*.npz 를 복사해 둔 곳
+  tol_root_cm: 1.0e-3                               # 경계 프레임 정답 일치 허용치
+  tol_rot: 1.0e-4
+  readme_methods: {off_two_stage: detail, off_ctx_post: model}   # lengths.yaml readme_reference 의 이름
+
+# 표준 발 미끄러짐 비율 [결정 K8] (GMD/CondMDI calculate_skating_ratio 를 LaFAN1 30 fps 로)
+skate_ratio:
+  joints: [LeftToe, RightToe]      # SMPL foot (발볼, HumanML3D 관절 10/11) 과 같은 위치
+  height_cm: 5.0                   # GMD thresh_height 0.05 m
+  speed_cm_s: 50.0                 # GMD thresh_vel 0.5 m/s (fps 20 → 2.5 cm/프레임). 물리 속도를 유지
+  window_s: 0.25                   # GMD avg_window 5 프레임 @ 20 fps → 30 fps 에서 7 프레임 (가장 가까운 홀수)
+  variant:                         # 민감도: GMD 문구 그대로 (2.5 cm/프레임, 창 5 프레임)
+    speed_cm_per_frame: 2.5
+    window: 5
+
+# 신뢰도 [결정 K7]
+bootstrap:
+  n: 10000
+  seed: 0
+  primary: f2b_pred_post
+  baselines: [off_two_stage, two_stage, ctx_post, off_ctx_post]
+  metrics: [L2P, L2Q, NPSS, foot_l2, foot_skate, skate_ratio]
+
+# 짧은 구간 이상 진단 [결정 K9]
+diag_short:
+  lengths: [5, 15, 30]
+  train_window: 42                 # 발 → 몸 학습 window (configs/data/lafan1.yaml splits.train.window)
+  last_ckpt: experiments/feet_to_body/last.pth
+
+batch_size: 64
+out_dir: outputs/reinforce        # 프로젝트 루트 기준, git 제외

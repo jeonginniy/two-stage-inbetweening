@@ -1,0 +1,58 @@
+# reinforce/: 발 → 몸 연구 보강 (A 단계, 학습 없음)
+
+목적: "발을 먼저 예측하고 그 발을 조건으로 전신을 채우면 (발 → 몸), 학습 범위 (trans ≤ 30) 안에서 Two-stage 보다
+정확하고 발 미끄러짐이 적다" 를 **공식 Two-stage 와 같은 클립, 같은 지표 코드로** 검증한다.
+설계와 판정 규칙은 `docs/assumptions.md` K1–K9 (결과 전에 고정), 결과는 K10–K13 과 `docs/reinforce_report.md`.
+
+모든 명령은 프로젝트 루트에서, `.venv` 를 켜고 `export TSI_ENV=lab` 한 뒤 실행한다.
+설정은 `configs/eval/reinforce.yaml` (방법, 길이, 체크포인트, 미끄러짐 비율, bootstrap) + `configs/eval/lengths.yaml` (평가셋, L2P 통계, F4).
+
+## 실행 순서
+
+| 순서 | 어디 | 명령 | 출력 | 시간 |
+|---|---|---|---|---|
+| 1 | 내 저장소 | `python reinforce/export_clips.py` | `outputs/reinforce/clips.json` (평가셋의 클립 목록, 데이터셋 순서) | 수 초 |
+| 2 | 내 저장소 → 공식 clone | `clips.json` 을 `~/projects/motion_inbetweening/ext/reinforce/clips.json` 으로 복사 | | |
+| 3 | **공식 clone** (env inbetween, GPU, TF32 끔) | 아래 "공식 Two-stage 내보내기" | `ext/reinforce/out/*.npz`, `summary.json` | 약 2 분 |
+| 4 | 공식 clone → 내 저장소 | npz 와 `summary.json` 을 `outputs/reinforce/official_preds/` 로 복사 (숫자·배열만) | 1.5 GB | |
+| 5 | 내 저장소 (GPU) | `python reinforce/eval_all.py` | `outputs/reinforce/perclip/<set>_t<trans>.npz` (클립별 지표), `*_decomp.json`, `run_info.json` | 약 1.5 분 |
+| 6 | 내 저장소 (CPU) | `python reinforce/analyze.py` | `outputs/reinforce/tables/{tables.md, main, readme_check, decomp, category, bootstrap}.csv` | 약 10 초 |
+| 7 | 내 저장소 (GPU) | `python reinforce/diag_short.py` | `outputs/reinforce/diag_short/{variants, profile, val_curves}.csv`, `diag.md` | 약 25 초 |
+
+### 공식 Two-stage 내보내기 (3 번)
+
+공식 저장소 파일은 고치지 않는다. 새 스크립트는 clone 의 `ext/` 안에만 둔다 (CLAUDE.md 의 비교용 예외).
+두 환경을 섞지 않는다: 아래 명령은 conda env `inbetween` 의 파이썬만 쓴다.
+
+```bash
+cd ~/projects/motion_inbetweening
+~/miniconda3/envs/inbetween/bin/python -I ext/reinforce_export.py 2>&1 | grep -v "^Processing file" | tee ext/logs/reinforce_export.log
+# official t  30 (2232 클립): Context+post L2P 1.0354 L2Q 0.5898 NPSS 0.1210 | Two-stage L2P 0.8948 L2Q 0.5446 NPSS 0.1124
+```
+
+5 / 15 / 30 / 45 의 값이 README 와 4 자리까지 같아야 한다. 자세한 기록은 clone 의 `ext/RUNBOOK_ko.md` §12 에 있다.
+
+### 확인할 것
+
+```bash
+python reinforce/analyze.py | grep "README 확인"
+# README 확인: 8/8 칸이 4 자리까지 같음
+pytest tests/test_reinforce.py -q
+# 12 passed
+```
+
+`eval_all.py` 는 공식 포즈를 내 정답 창에 끼울 때 정답과 경계 프레임 차이가 허용치 (`reinforce.yaml` `official.tol_*`)
+를 넘으면 ValueError 로 멈춘다 (K3). 다른 클립에 끼우는 실수를 막기 위해서다.
+
+## 파일
+
+| 파일 | 하는 일 |
+|---|---|
+| `export_clips.py` | 평가셋 (official 2232, long 2151) 의 클립 목록 (BVH 이름, 시작 프레임) 을 JSON 으로 |
+| `common.py` | 모델 로드, 공식 포즈 읽기 (`OfficialPreds`), 한 배치의 모든 방법 예측 (`predict_batch`), 발 오차 분해 (`foot_error_parts`), 클립별 지표 (`clip_metrics`), 표준 미끄러짐 비율 설정 |
+| `eval_all.py` | 셋·길이마다 모든 방법의 클립별 지표를 npz 로 저장 (A1, A2, A5) |
+| `analyze.py` | 주 표, README 확인, 발 오차 분해, 동작별 (A3), paired bootstrap (A4) |
+| `diag_short.py` | 정답 발 trans 5 이상 현상 진단 (A6): 창 길이 · target 뒤 발 · 후처리 · best vs last · val 곡선 |
+
+표준 미끄러짐 비율 (GMD / CondMDI 정의, 30 fps 적용) 은 `src/evaluation/metrics.skating_ratio_per_clip` 에 있다 (K8).
+기존 F4 지표 (`MetricAccumulator`) 는 바꾸지 않았다.

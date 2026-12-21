@@ -15,6 +15,7 @@
 | 발→몸 | 발 조건 전신 예측 (교수님 피드백 2단계: 발 → 몸). 1차 = 정답 발 조건 (상한) | ✅ 학습·평가 완료 (브랜치 `feat/feet-to-body`, `experiments/feet_to_body/best.pth` = iteration 164000). 정답 발: trans 30 L2P 0.650 (Two-stage 0.991), 예측한 발: 0.954. 결과 표는 [feet_to_body/README.md](feet_to_body/README.md). 2차 (예측한 발로 학습, `experiments/feet_to_body_pred/`, best = 152000) 완료: trans 30 L2P 0.942 로 1차 (0.954) 와 거의 같음. Two-stage 보다 좋은 길이는 trans 30 뿐. 발 오차 민감도 (trans 30: 발 오차 6.9 → 5.2 cm 면 L2P 0.84)·영상 (`outputs/videos/feet_to_body/`)·발 전용 모델 v2 ([foot_v2/README.md](foot_v2/README.md): 발 속도 손실, 발 L2 는 그대로 6.9 → 6.8 cm, 발 미끄러짐만 −7%) |
 | 발 | 발 전용 In-betweening (교수님 피드백: 발만 먼저 예측) | ✅ 학습·평가 완료 (브랜치 `feat/foot-only`, `experiments/foot_only/best.pth` = iteration 454000, `outputs/eval/foot_only/`), 발 영상 ✅ (`foot_only/render_feet.py`) |
 | 긴 구간 | 긴 transition 재학습 (MotionBricks 참고, 목표: 10 초까지 정확 + 발 미끄러짐·자세 무너짐 없음) | ✅ 학습·평가 완료 (`experiments/ctx_long_pp/best.pth` = iteration 295000, `outputs/eval/ctx_long_pp/`). trans 90 / 150 / 300 L2P 6.31 / 12.48 / 21.80 → 4.22 / 8.41 / 17.75, 경계 점프 75 → 0.75 cm/frame. 짧은 길이 (≤ 30) 는 7–16% 나빠서 Two-stage 를 쓴다. 아래 "긴 transition 재학습 결과", [docs/assumptions.md](docs/assumptions.md) J 절 |
+| 보강 | 발→몸 연구 보강 (학회 투고 준비): 공식 Two-stage 와 같은 클립·같은 지표로 공정 비교 + 발 오차 분해 + bootstrap CI | 🔨 A 단계 (학습 없음) 완료, B 단계 (학습) 는 승인 대기 (브랜치 `feat/reinforce`, 코드 [reinforce/](reinforce/README.md)). 공식 Two-stage 를 내 지표로 재도 README 와 4 자리 같음. 주 방법 (예측 발 → 몸) 은 **모든 길이에서 공식 Two-stage 보다 L2P 가 나쁨** (trans 30: 0.942 vs 0.895). trans 5 이상의 원인 = 몸 모델 창 길이 불일치. 보고서 [docs/reinforce_report.md](docs/reinforce_report.md), [docs/assumptions.md](docs/assumptions.md) K 절 |
 
 ### 1단계 결과 (연구실, 실제 LaFAN1)
 
@@ -173,6 +174,23 @@ long 평가셋 2151 클립 L2P (굵게 = 그 길이에서 가장 좋음):
 - 남은 한계: 10 초 동작은 실제보다 느리고 밋밋하다 (루트 속도 GT 의 64%, 떨림 GT 의 1/4 = 평균 동작). 결정적 회귀의 한계라
   생성 모델이나 중간 keyframe 이 필요하다. 발 고정 없이는 미끄러짐이 GT 의 6–11 배 (trans ≥ 30).
 - 영상: `outputs/videos/trans_{90,150,300}_ctx_long_pp{,_lock}/` (ctx_base 영상 `trans_{90,150,300}/` 과 같은 클립).
+
+### 발 → 몸 보강 A 단계 (브랜치 `feat/reinforce`, docs/assumptions.md K 절)
+
+공식 Two-stage (공개 체크포인트, TF32 끔) 의 출력 포즈를 공식 clone 에서 내보내고, 내 지표 코드로 같은 2232 클립에서 쟀다.
+공식 방법의 L2P · L2Q · NPSS 는 README 와 4 자리까지 같다. 판정 규칙은 결과 전에 K1–K9 로 고정했다.
+
+| trans | 공식 Two-stage | 내 Two-stage | 발 → 몸 (예측 발) + 후처리 | 발 → 몸 (정답 발) | 발 L2 cm: 공식 / 발 전용 / 발 → 몸 출력 |
+|---|---|---|---|---|---|
+| 5 | **0.1049** | 0.1136 | 0.1638 | 0.3604 | 0.91 / 1.00 / 1.57 |
+| 15 | **0.3943** | 0.4302 | 0.4699 | 0.4503 | 2.99 / 2.73 / 3.66 |
+| 30 | **0.8948** | 0.9909 | 0.9421 | 0.6504 | 7.23 / 6.91 / 7.39 |
+| 45 (밖) | **1.6777** | 1.8429 | 1.8582 | 1.2279 | 14.92 / 14.67 / 15.51 |
+
+- 발 → 몸 (예측 발) 은 모든 길이에서 공식 Two-stage 보다 나쁘다 (trans 30 +5.3 %, 95 % CI [+0.038, +0.057]). 내 Two-stage 보다는 trans 30·40 에서만 좋다.
+- 발 오차의 몫 (trans 30): 발끼리의 상대 배치 48 %, 발 중심 위치 38 %, 높이 13 %. 정답 접촉 프레임은 오차의 8 % 뿐이다.
+- 정답 발 trans 5·15 가 나쁜 이유는 몸 모델의 학습 창 (42) 과 평가 창 (ctx + t + 2) 의 길이 불일치다 (창을 42 로 채우면 trans 5 0.360 → 0.146).
+- 자세한 표, 결론, B 단계 후보 순위: [docs/reinforce_report.md](docs/reinforce_report.md).
 
 ## 폴더 구조
 

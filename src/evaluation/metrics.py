@@ -148,6 +148,43 @@ def foot_skating_per_clip(gpos: Tensor, foot_idx: Sequence[int], height_cm: floa
     return (v * w).mean(dim=(1, 2))
 
 
+def box_filter_1d(x: Tensor, size: int) -> Tensor:
+    """시간 축 (dim=1) 이동평균, 바깥은 0 으로 채움. scipy.ndimage.uniform_filter1d(size, mode='constant', origin=0) 과 같다.
+
+    출력 i 는 입력 [i − size//2, i − size//2 + size − 1] 의 평균 (창이 밖으로 나가면 그 칸은 0 으로 셈).
+    입력:  x (B, N, F). 출력: 같은 shape
+    """
+    left = size // 2
+    right = size - 1 - left
+    pad = torch.nn.functional.pad(x.transpose(1, 2), (left, right))               # (B, F, N + size − 1)
+    return pad.unfold(-1, size, 1).mean(-1).transpose(1, 2)                       # (B, N, F)
+
+
+def skating_ratio_per_clip(gpos: Tensor, foot_idx: Sequence[int], frames: slice, height_cm: float = 5.0,
+                           speed_cm_per_frame: float = 50.0 / 30.0, window: int = 7) -> Tensor:
+    """표준 발 미끄러짐 비율 (클립별, 0~1) [결정 K8]. GMD / CondMDI 의 calculate_skating_ratio 를 LaFAN1 로 옮긴 것.
+
+    원본 (HumanML3D, 20 fps, m): 프레임 쌍 (p, p+1) 이
+      - 접촉: 두 프레임 모두 발 높이 < 0.05
+      - 미끄러짐: 접촉 이고, 수평 속도 > 0.5 m/s 이고, 그 속도의 5 프레임 중심 이동평균도 > 0.5 m/s
+    좌우 발 중 하나라도 미끄러지면 그 쌍을 센다 (OR). 비율 = 센 쌍 / 쌍 수.
+    여기서는 단위 cm, 속도 문턱은 프레임당 cm (기본 50 cm/s ÷ 30 fps), 이동평균 창 기본 7 프레임 (0.25 s).
+    속도·이동평균은 창 전체에서 계산하고, 끝 프레임 p+1 이 transition [s, e) 안인 쌍만 센다 (F4 와 같은 프레임).
+
+    입력:  gpos (B, T, J, 3) 전역 관절 위치 (cm, Y 위, 바닥 y ≈ 0), foot_idx (발 관절 번호, 예 [LeftToe, RightToe])
+    출력:  (B,)
+    """
+    feet = gpos[..., list(foot_idx), :]                                           # (B, T, F, 3)
+    v = (feet[:, 1:, :, [0, 2]] - feet[:, :-1, :, [0, 2]]).norm(dim=-1)            # (B, T−1, F) 쌍 p → p+1
+    v_avg = box_filter_1d(v, window)
+    h = feet[..., 1]
+    contact = (h[:, :-1] < height_cm) & (h[:, 1:] < height_cm)                    # (B, T−1, F)
+    skate = contact & (v > speed_cm_per_frame) & (v_avg > speed_cm_per_frame)
+    skate = skate.any(dim=-1)                                                     # (B, T−1) 좌우 OR
+    s, e = frames.start, frames.stop
+    return skate[:, s - 1:e - 1].to(gpos.dtype).mean(dim=1)
+
+
 def boundary_jump_per_clip(gpos_pred: Tensor, gpos_gt: Tensor, frames: slice) -> Tensor:
     """경계 점프 (클립별, cm/frame) [결정 J8]. 두 경계 속도 오차의 평균.
 
