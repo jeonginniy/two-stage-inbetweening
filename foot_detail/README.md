@@ -29,6 +29,9 @@ python reinforce/eval_all.py --body-window train_hold --foot-det    # → output
 python reinforce/analyze.py --tag b2_foot_det                        # → outputs/reinforce/b2_foot_det/tables/
 ```
 
+결과 (K19): `best.pth` = 376000, val trans 30 발 L2 6.729 vs 1 단계 6.745 cm (−0.2 %). 공식 벤치마크 6.907 → 6.894 cm 로
+K15 판정 **실패** (목표 5.2 cm). 자세한 표는 `docs/reinforce_report.md` B2.
+
 log.csv 의 `val30_foot_l2` (2 단계) 와 `val30_stage1_foot_l2` (같은 배치의 1 단계, 6.75 cm) 를 비교하면 된다.
 best = `val30_loss` 최소. 학습 초반 (warmup 8000 전후) 에는 2 단계가 1 단계보다 나쁜 것이 정상이다
 (det_base 도 2k 에서 자기 Context 의 2 배 오차).

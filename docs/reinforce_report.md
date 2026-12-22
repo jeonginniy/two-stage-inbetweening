@@ -1,6 +1,6 @@
-# 발 → 몸 연구 보강: A 단계 보고 + B 단계 진행 (2026-12-21, 브랜치 `feat/reinforce`)
+# 발 → 몸 연구 보강: A 단계 보고 + B 단계 진행 (2026-12-21–22, 브랜치 `feat/reinforce`)
 
-B 단계 진행 상황 (B1 창 규칙 결과, B2 발 전용 Detail 시험 학습) 은 아래 "B 단계 진행" 절에 있다.
+B 단계 결과 (B1 창 규칙, B2 발 전용 Detail) 는 아래 "B 단계 진행" 절에 있다.
 교수님 미팅용 요약 표는 B1 규칙 (K14) 의 값으로 바꿨고, A 단계 값을 괄호로 같이 적었다.
 
 검증할 주장: "발을 먼저 예측하고 그 발을 조건으로 전신을 채우면, 학습 범위 (trans ≤ 30) 안에서 Two-stage 보다 정확하고 발 미끄러짐이 적다."
@@ -8,6 +8,14 @@ B 단계 진행 상황 (B1 창 규칙 결과, B2 발 전용 Detail 시험 학습
 숫자는 모두 각 run 의 best.pth 로 냈다 (A6 진단의 last.pth 비교만 예외). 벤치마크를 보고 고른 설정은 없고, 결과를 본 뒤의 분석은 따로 표시했다.
 
 ## 결론
+
+B 단계 (2026-12-22) 까지 반영한 요약:
+- B1 (창 규칙, 학습 없음): trans 5·15 의 L2P 가 좋아졌지만 모든 길이에서 여전히 공식 Two-stage 보다 나쁘다.
+- B2 (발 전용 Detail, 500k 학습): **실패** (K15 판정). trans 30 발 L2 6.91 → 6.89 cm (−0.2 %, 목표 5.2, 공식과 비기는 선 6.06).
+  그 발로 채운 전신도 그대로다 (L2P 0.947 vs 공식 Two-stage 0.895, +5.8 %, 95 % CI [+0.043, +0.061]).
+- 따라서 주장 ("공식 Two-stage 보다 정확하고 덜 미끄러진다") 은 B 단계 뒤에도 성립하지 않는다. 아래 A 단계 결론은 그대로 유효하다.
+
+A 단계 결론:
 
 - **공식 Two-stage 와 공정하게 비교하면 주장은 성립하지 않는다.**
   - 발 → 몸 (예측 발, 후처리) 은 trans 5 / 15 / 30 / 40 / 45 / 60 / 90 의 모든 길이에서 공식 Two-stage 보다 L2P 가 나쁘다. trans 30: 0.9421 vs 0.8948 (+5.3 %, 95 % CI [+0.038, +0.057]).
@@ -337,7 +345,7 @@ bootstrap (B1, 발 → 몸 예측 발 + 후처리 − 기준선, 클립 95 % CI;
 
 결과: `outputs/reinforce/b1_train_hold/tables/tables.md` (모든 지표·길이·bootstrap).
 
-### B2. 발 전용 Detail: 시험 학습 (K15)
+### B2. 발 전용 Detail (K15, K17–K19)
 
 설계 (학습 전에 고정, K15):
 - 1 단계 = 발 전용 모델 (`foot_only/best.pth`, 고정).
@@ -363,6 +371,42 @@ val trans 30 위치 오차 2k 12.46, 20k 6.78, 100k 6.41 cm (Context 6.36).
 본 학습 `experiments/foot_det` 은 2026-12-22 07:47 에 시작했다 (K18). 평가 코드 (`eval_all.py --foot-det`) 는
 시험 학습 체크포인트로 미리 확인했다: 기존 방법 값은 B1 과 같고, 평가 경로와 학습 경로의 발 오차가 같다.
 
+#### 본 학습 결과 (K19)
+
+500k 학습을 4 시간 11 분 만에 마쳤다. `best.pth` = 376000 iteration (`val30_loss` 최소, K15 규칙).
+
+학습 곡선 (val trans 30 발 L2, cm; 1 단계 = 같은 배치의 발 전용 모델 6.745):
+
+| iteration | 4k | 20k | 50k | 100k | 200k | 376k (best) | 500k |
+|---|---|---|---|---|---|---|---|
+| 2 단계 | 8.11 | 6.98 | 7.01 | 6.76 | 6.76 | 6.73 | 6.74 |
+
+- 2 단계는 100k 무렵 1 단계 수준까지 내려온 뒤 거기서 멈췄다. best 에서 −0.2 %.
+- 학습 데이터에서도 거의 같다 (마지막 50k 평균 위치 손실 0.700 vs 1 단계 0.717 cm, −2 %). 즉 과적합이 아니라 학습 데이터에서도 1 단계보다 나아지지 못했다.
+
+공식 벤치마크 (B1 창 규칙, `outputs/reinforce/b2_foot_det/tables/tables.md`):
+
+| trans | 발 L2 cm: 1 단계 → **발 전용 Detail** (공식 Two-stage) | F4 미끄러짐: 1 단계 → 발 전용 Detail (공식) | L2P 발 → 몸: 1 단계 발 → **발 전용 Detail 발** (공식 Two-stage) |
+|---|---|---|---|
+| 5 | 1.001 → 1.000 (0.909) | 0.102 → 0.113 (0.134) | 0.1265 → 0.1265 (0.1049) |
+| 15 | 2.725 → 2.713 (2.991) | 0.110 → 0.124 (0.189) | 0.4300 → 0.4304 (0.3943) |
+| 30 | 6.907 → **6.894** (7.227) | 0.191 → 0.214 (0.311) | 0.9454 → **0.9467** (0.8948) |
+| 40 | 11.709 → 11.686 (11.933) | 0.289 → 0.335 (0.458) | 1.4909 → 1.4905 (1.3749) |
+| 45 | 14.668 → 14.650 (14.924) | 0.334 → 0.395 (0.541) | 1.8647 → 1.8657 (1.6777) |
+| 60 (long) | 25.06 → 25.19 (25.71) | 0.445 → 0.547 (0.859) | 3.5039 → 3.5155 (2.9226) |
+| 90 (long) | 50.04 → 51.00 (51.99) | 0.569 → 0.733 (1.182) | 7.3813 → 7.4206 (6.3741) |
+
+판정 (K15, 결과 전에 고정한 기준):
+- **발 L2 (trans 30) 6.894 cm ≥ 6.06 cm → 실패.** 1 단계 대비 −0.2 % (클립 CI [−0.024, −0.003] cm, 파일 단위는 불명).
+- **주장: 성립하지 않음.** 발 전용 Detail 발로 채운 전신의 L2P 는 공식 Two-stage 보다 +5.8 % (클립 CI [+0.043, +0.061], 파일 단위도 나쁨).
+  1 단계 발을 쓴 B1 (0.9454) 과도 거의 같다 (+0.1 %).
+- 발 미끄러짐은 오히려 나빠졌다. F4 가 1 단계 대비 trans 5–45 에서 +11–18 %, 표준 비율도 +4–7 % (모두 CI 가 0 위).
+  공식 Two-stage 보다는 여전히 F4 가 낮다 (trans 30: −31 %).
+
+해석 (검증하지 않은 추측):
+- 2 단계 입력에는 1 단계가 이미 쓰는 정보 (아는 프레임) 와 1 단계 출력밖에 없다. 1 단계가 이미 충분히 학습되어 있으면 2 단계가 고칠 것이 거의 없다는 설명과 맞는다.
+- 전신 Detail (det_base, 자기 Context 대비 −2.5 %) 과 G21 (덜 학습된 Context 위 Detail, −4.0 %) 에서 본 "우리 Detail 은 이득이 작다" 와 같은 모양이다.
+
 **위험**: det_base 는 끝까지 학습해도 자기 Context 대비 위치 오차를 6.36 → 6.20 cm (−2.5 %) 만 줄였다 (G15·G16·G18, 원인 미해결).
 같은 구조의 발 전용 Detail 도 이득이 작을 수 있다. 목표 5.2 cm 는 1 단계 대비 −23 % 이고, 이는 공식 Detail 이 발 오차를 줄인 폭 (−20 %) 보다도 크다.
 
@@ -384,8 +428,10 @@ val trans 30 위치 오차 2k 12.46, 20k 6.78, 100k 6.41 cm (Context 6.36).
 
 정답 발 값은 후처리 없음이다.
 
+B2 (발 전용 Detail) 의 발로 바꿔도 이 표의 발 → 몸 값은 거의 그대로다 (trans 30 L2P 0.947, 발 L2 7.44 cm). 발 전용 Detail 자체의 발 L2 는 6.89 cm 로 1 단계 (6.91) 와 같다.
+
 **결론**:
-- 공식 Two-stage 대비로는 주장이 성립하지 않는다.
+- 공식 Two-stage 대비로는 주장이 성립하지 않는다. B 단계 (창 규칙, 발 전용 Detail) 뒤에도 같다.
 - 내 Two-stage 대비 trans 30·40 정확도에서만 성립한다 (trans 15 는 비김).
 - 정답 발을 주면 trans 30 에서 27 % 좋아진다. 즉 발 → 몸 구조 자체는 유망하고, **병목은 발 예측 정확도**다.
 
@@ -398,8 +444,11 @@ val trans 30 위치 오차 2k 12.46, 20k 6.78, 100k 6.41 cm (Context 6.36).
 
 **다음 단계**:
 1. 몸 모델 창 길이 수정: 완료 (B1, 학습 없음). trans 5·15 가 좋아졌지만 공식보다는 여전히 나쁘다.
-2. 발 전용 Detail 단계로 발 오차를 6.1 cm (공식과 동률) → 5.2 cm 목표로 낮추기: 시험 학습 완료, 본 학습 진행 중 (2026-12-22 시작, 약 4.5 시간, K18). 우리 Detail 구현이 위치 오차를 2.5 % 만 줄였던 점이 위험이다.
-3. 또는 주장을 "발자국 제어가 가능한 in-betweening" (정답 발 조건 0.652) 으로 바꾸기.
+2. 발 전용 Detail 단계로 발 오차 낮추기: 완료, **실패** (6.91 → 6.89 cm, 목표 5.2). 같은 구조를 한 번 더 얹는 방식으로는 발 오차가 줄지 않는다.
+3. 남은 선택지:
+   - (a) 주장을 "발자국 제어가 가능한 in-betweening" (정답 발 조건 trans 30 L2P 0.652 vs 공식 0.895) 으로 바꾸기. 이번 데이터로 이미 뒷받침된다.
+   - (b) 발 예측에 새 정보나 다른 구조 넣기 (B 단계 후보 3 순위 "루트 궤적과 발 함께 예측" 등). 지금까지 시도 (속도 손실, 학습 길이, Detail 단계) 는 모두 3 % 이하였다.
+   - (c) 내 Two-stage 가 공식보다 약한 원인 (G15) 을 먼저 찾기.
 
 ---
 
@@ -416,11 +465,12 @@ python reinforce/diag_short.py          # A6 진단 → outputs/reinforce/diag_s
 python reinforce/eval_all.py --body-window train_hold    # B1 → outputs/reinforce/b1_train_hold/perclip/ (약 1.5 분)
 python reinforce/analyze.py --tag b1_train_hold          # B1 표 → outputs/reinforce/b1_train_hold/tables/
 python foot_detail/train_foot_detail.py --run-name fdet_smoke --max-iters 2000    # B2 시험 학습 (foot_detail/README.md)
-python reinforce/eval_all.py --body-window train_hold --foot-det    # B2 평가 (foot_det 학습 뒤) → outputs/reinforce/b2_foot_det/
+nohup python foot_detail/train_foot_detail.py --env lab --run-name foot_det > foot_det.out 2>&1 &   # B2 본 학습 (약 4.2 시간)
+python reinforce/eval_all.py --body-window train_hold --foot-det    # B2 평가 → outputs/reinforce/b2_foot_det/ (약 2 분)
 python reinforce/analyze.py --tag b2_foot_det
 pytest                                  # 152 passed, 4 skipped
 ```
 
-- 설계: `docs/assumptions.md` K1–K9, K14–K15, K18. 결과 요약: K10–K13, K16–K17.
+- 설계: `docs/assumptions.md` K1–K9, K14–K15, K18. 결과 요약: K10–K13, K16–K17, K19.
 - 자동 생성 표 (모든 지표·길이·기준선): `outputs/reinforce/tables/{tables.md, main.csv, decomp.csv, category.csv, bootstrap.csv, readme_check.csv}`.
 - 공식 실행 기록: `~/projects/motion_inbetweening/ext/RUNBOOK_ko.md` §12, 로그 `ext/logs/reinforce_export.log`.
