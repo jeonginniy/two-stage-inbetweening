@@ -73,6 +73,14 @@ b2:
     f2b_fdet_post: [off_two_stage, two_stage, ctx_post, off_ctx_post, f2b_pred_post]
     foot_det: [off_two_stage, two_stage, foot_only, f2b_pred_post]
 
+# 발 궤적 조건 제어 주장 [결정 K20, 사후] (reinforce/control.py → outputs/reinforce/control/)
+# 새 추론 없이 tag 폴더의 perclip 을 다시 분석한다. bootstrap n / seed / 지표는 위 bootstrap 과 같다.
+control:
+  tag: b1_train_hold                    # K14 창 규칙 결과 (정답 발 f2b_gt 포함)
+  out: control                          # outputs/reinforce/<out>/
+  primary: f2b_gt                       # 정답 발 조건 (feet_to_body/best, 후처리 없음, K1)
+  baselines: [off_two_stage, two_stage, ctx_post, off_ctx_post]
+
 # 짧은 구간 이상 진단 [결정 K9]
 diag_short:
   lengths: [5, 15, 30]

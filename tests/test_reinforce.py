@@ -11,6 +11,8 @@
     6) OfficialPreds.x_raw: 경계·정답이 맞으면 transition 만 바꾸고, 다르면 ValueError (K3)
     7) B1 창 규칙 (K14): pad_body_inputs 의 모양·고정 값, 늘린 프레임의 전신 값이 출력에 영향을 주지 않음,
        run_body_window("eval") = 기존 계산, "train_hold" = 늘려서 실행 후 앞 L 프레임
+    8) 발 궤적 조건 제어 (K20, reinforce/control.py): 주 방법만 바꾼 설정 사본 (원본 그대로),
+       길이별 판정 = L2P · F4 · 미끄러짐 비율 모두 클립·파일 단위 "better" 일 때만 성립
 
 실행: pytest tests/test_reinforce.py -v
 """
@@ -21,6 +23,7 @@ import pytest
 import torch
 
 from reinforce.analyze import boot_counts, paired_values, verdict
+from reinforce.control import control_rcfg, length_verdicts
 from feet_to_body.evaluate import BodyRun
 from feet_to_body.model import build_body_model
 from feet_to_body.train_utils import run_body_model
@@ -281,3 +284,41 @@ def test_run_body_window_modes():
     assert not torch.allclose(out[:, spec.seq_slice], ref[:, spec.seq_slice])     # attend_all 이라 창 길이에 따라 다름
     with pytest.raises(ValueError):
         run_body_window(run, x, cond, spec, layout, "other")
+
+
+# -----------------------------------------------------------------------------
+# 8) 발 궤적 조건 제어 주장 (K20, reinforce/control.py)
+# -----------------------------------------------------------------------------
+def _boot_row(s, t, metric, clip, file, primary="f2b_gt", baseline="off_two_stage"):
+    return {"set": s, "trans": t, "primary": primary, "baseline": baseline, "metric": metric,
+            "verdict": clip, "verdict_file": file}
+
+
+def test_control_rcfg_swaps_primary_without_mutating():
+    rcfg = {"out_dir": "outputs/reinforce",
+            "bootstrap": {"n": 10, "seed": 0, "primary": "f2b_pred_post", "baselines": ["a"], "metrics": ["L2P"]},
+            "b2": {"bootstrap": {"x": ["a"]}},
+            "control": {"tag": "b1_train_hold", "out": "control", "primary": "f2b_gt", "baselines": ["a", "b"]}}
+    src, dst = control_rcfg(rcfg)
+    assert src["out_dir"] == "outputs/reinforce/b1_train_hold" and dst["out_dir"] == "outputs/reinforce/control"
+    assert src["bootstrap"]["primary"] == "f2b_gt" and src["bootstrap"]["baselines"] == ["a", "b"]
+    assert "b2" not in src and src["bootstrap"]["seed"] == 0                  # 같은 표본 (K7) · 주 방법 쌍 하나만
+    assert rcfg["bootstrap"]["primary"] == "f2b_pred_post" and rcfg["out_dir"] == "outputs/reinforce" and "b2" in rcfg
+
+
+def test_length_verdicts_needs_clip_and_file_for_all_metrics():
+    boot = []
+    for m in ("L2P", "foot_skate", "skate_ratio"):
+        boot.append(_boot_row("official", 30, m, "better", "better"))
+        boot.append(_boot_row("official", 15, m, "better", "unclear" if m == "foot_skate" else "better"))
+        boot.append(_boot_row("official", 30, m, "worse", "worse", baseline="two_stage"))   # 다른 기준선은 무시
+    boot.append(_boot_row("long", 60, "L2P", "better", "better"))
+    boot.append(_boot_row("long", 60, "foot_skate", "better", "better"))
+    boot.append(_boot_row("long", 60, "skate_ratio", "unclear", "better"))
+    ver = {(r["set"], r["trans"]): r for r in length_verdicts(boot, "f2b_gt")}
+    assert ver[("official", 30)]["claim"] and ver[("official", 30)]["L2P_ok"]
+    assert not ver[("official", 15)]["claim"] and not ver[("official", 15)]["foot_skate_ok"]
+    assert ver[("official", 15)]["L2P_ok"] and not ver[("long", 60)]["claim"]
+    assert [k for k in ver] == [("official", 15), ("official", 30), ("long", 60)]     # official 먼저, 길이 순
+    with pytest.raises(ValueError):
+        length_verdicts(boot[:1], "f2b_gt")                                       # 지표가 빠지면 에러
