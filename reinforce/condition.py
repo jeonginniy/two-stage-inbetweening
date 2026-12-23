@@ -12,13 +12,14 @@
     footstep_weights: 발 하나의 편집 가중치 w(k) ∈ [0, 1]. 디딘 구간은 일정 (미끄러지지 않음), 경계는 0.
     edit_feet       : 정답 발을 transition 안에서 옆 (z) / 앞 (x) 으로 d · w(k) 만큼 옮긴 "바꾼 발".
     leg_extension   : 다리가 거의 끝까지 펴진 (IK 가 닿지 않을 때 생김) 다리·프레임 비율 (자연스러움 대용 지표).
+    leg_extended    : 같은 기준의 프레임 · 다리별 참/거짓 (K30 영상용). transition 평균 = leg_extension.
     boundary_jump_parts : 경계 점프 (J8) 를 시작 경계와 끝 경계로 나눈 값 (K26 기술 지표). 둘의 평균 = 기존 경계 점프.
 
 좌표: 모두 정렬 좌표 (마지막 context 프레임의 루트 XZ = 0, +X 방향, Y 위, cm). 발 4 관절 순서는
       foot_only.data.FOOT_JOINT_NAMES = [LeftFoot, LeftToe, RightFoot, RightToe] (발목, 발가락).
 shape: B = 배치, L = 창 길이 (ctx + trans + 2), J = 22, D = 135.
 
-쓰는 곳: reinforce/eval_k22.py, tests/test_reinforce.py (boundary_jump_parts 는 K26)
+쓰는 곳: reinforce/eval_k22.py, reinforce/render_k30.py, tests/test_reinforce.py (boundary_jump_parts 는 K26, leg_extended 는 K30)
 """
 from __future__ import annotations
 
@@ -176,6 +177,21 @@ def leg_extension(gpos: Tensor, offsets: Tensor, skel: Skeleton, frames: slice, 
         d = (gpos[:, frames, hip] - gpos[:, frames, ankle]).norm(dim=-1)                      # (B, n)
         out.append((d >= ratio * reach[:, None]).float())
     return torch.cat(out, dim=1).mean(dim=1)
+
+
+def leg_extended(gpos: Tensor, offsets: Tensor, skel: Skeleton, ratio: float) -> Tensor:
+    """프레임 · 다리별 "펴짐" 여부 [결정 K30]: leg_extension 과 같은 기준을 모든 프레임에.
+
+    입력:  gpos (B, L, J, 3), offsets (B, 1, J, 3), ratio (예: 0.995)
+    출력:  (B, L, 2) bool, 마지막 차원 = LEGS 순서 (왼, 오른). transition 프레임의 평균 = leg_extension 값.
+    """
+    out = []
+    for names in LEGS:
+        hip, knee, ankle = (skel.names.index(n) for n in names[:3])
+        reach = offsets[:, 0, knee].norm(dim=-1) + offsets[:, 0, ankle].norm(dim=-1)          # (B,)
+        d = (gpos[:, :, hip] - gpos[:, :, ankle]).norm(dim=-1)                                # (B, L)
+        out.append(d >= ratio * reach[:, None])
+    return torch.stack(out, dim=-1)
 
 
 def boundary_jump_parts(gpos_pred: Tensor, gpos_gt: Tensor, frames: slice) -> tuple[Tensor, Tensor]:

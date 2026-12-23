@@ -1,0 +1,44 @@
+# =============================================================================
+# K30 영상 비교 설정: 발 → 몸 + ramp + IK vs 공식 Two-stage + ramp + IK (docs/assumptions.md K30)
+# -----------------------------------------------------------------------------
+# - 사용처: reinforce/render_k30.py (load_named_config("viz", "reinforce_k30"))
+# - 모델·체크포인트·공식 예측·평가셋은 configs/eval/reinforce.yaml (k28 절) 과 lengths.yaml 을 그대로 쓴다.
+# - 값의 출처: [결정 K30] = 영상을 보기 전에 정한 값
+# =============================================================================
+
+section: k28                   # reinforce.yaml 의 절: 계산 (ramp, IK, 다리 펴짐 비율) 과 클립별 값 (perclip) 의 출처
+lengths: [30, 45]              # [결정 K30] V12 가 성립한 길이 중 학습 범위 끝 (30) 과 가장 긴 길이 (45)
+
+# 칸 (왼쪽 → 오른쪽) [결정 K30]. method = eval_k22 의 방법 이름, gt = 정답
+panels:
+  - {method: gt, label: "GT"}
+  - {method: off_two_stage_ramp_ik, label: "Official Two-stage + ramp + IK"}
+  - {method: f2b_gt_ramp_ik, label: "Feet->body + ramp + IK"}
+
+# 클립 고르는 규칙 [결정 K30]. 값 = perclip npz 의 "<방법>__<지표>" 차이 (primary − baseline)
+#   kind: quantile → 백분위수 q 에 가장 가까운 클립, max / min → 가장 큰 / 작은 클립. 동점이면 클립 번호가 작은 것
+rules:
+  - {name: l2p_p10, metric: L2P, primary: f2b_gt_ramp_ik, baseline: off_two_stage_ramp_ik, kind: quantile, q: 10}
+  - {name: l2p_p50, metric: L2P, primary: f2b_gt_ramp_ik, baseline: off_two_stage_ramp_ik, kind: quantile, q: 50}
+  - {name: l2p_p90, metric: L2P, primary: f2b_gt_ramp_ik, baseline: off_two_stage_ramp_ik, kind: quantile, q: 90}
+  - {name: legext_max, metric: leg_ext, primary: off_two_stage_ramp_ik, baseline: f2b_gt_ramp_ik, kind: max}
+  - {name: legext_min, metric: leg_ext, primary: off_two_stage_ramp_ik, baseline: f2b_gt_ramp_ik, kind: min}
+  - {name: jitter_max, metric: jitter, primary: f2b_gt_ramp_ik, baseline: off_two_stage_ramp_ik, kind: max}
+  - {name: jitter_min, metric: jitter, primary: f2b_gt_ramp_ik, baseline: off_two_stage_ramp_ik, kind: min}
+
+segment_colors:                # configs/viz/video.yaml 과 같은 구간 색
+  context: "#1f77b4"
+  generated: "#ff7f0e"
+  target: "#d62728"
+ghost_color: "#9e9e9e"         # 방법 칸에 겹쳐 그리는 GT (얇은 회색)
+given_feet_color: "#2ca02c"    # 준 발 4 관절 (초록 점) = 정답 발
+leg_ext_color: "#d61bd6"       # 펴진 다리 (엉덩이–무릎–발목) 덧그림 (자홍)
+series_colors:                 # 아래 그래프 선 색: GT / 공식 / 발 → 몸
+  gt: "#555555"
+  off_two_stage_ramp_ik: "#1f77b4"
+  f2b_gt_ramp_ik: "#e377c2"
+target_hold_frames: 15         # target 프레임을 멈춰서 보여줄 프레임 수 (기존 영상과 같음)
+fps: 15                        # [결정 K30] 0.5 배속 (데이터 30 fps)
+dpi: 100
+figsize: [12.8, 7.2]
+out_dir: outputs/videos/reinforce_k30        # trans<t>/<규칙>_<클립>.mp4, selection.csv

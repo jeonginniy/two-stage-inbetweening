@@ -21,6 +21,9 @@
    12) 같은 후처리 기준선 (K28, eval_k22.ramp_raw · base_variants): 정규화 → ramp → 되돌림 = 정규화 없이 ramp,
        바탕 출력이 달라도 ramp (+ IK, 루트 이동 + IK) 뒤 첫 · 마지막 transition 프레임이 같다 (K27 해석의 근거),
        접미사 설정 (eval_k22.base_variant_names)
+   13) 영상 비교 (K30): 프레임별 다리 펴짐 (condition.leg_extended) 의 transition 평균 = leg_extension,
+       프레임별 떨림 (render_k30.frame_jitter) 의 transition 평균 = jitter_per_clip (J8),
+       클립 고르기 (render_k30.select_clips): 백분위수에 가장 가까운 클립, max / min, 동점이면 작은 번호, 중복은 합침
 
 실행: pytest tests/test_reinforce.py -v
 """
@@ -483,3 +486,36 @@ def test_base_ramp_variants_same_boundaries():
     assert base_variant_names({}) == [] and base_variant_names({"base_variants": ["ramp_ik"]}) == ["ramp_ik"]
     with pytest.raises(ValueError):
         base_variant_names({"base_variants": ["post_ik"]})
+
+
+def test_frame_leg_extension_and_jitter_match_clip_metrics():
+    """K30: 프레임별 값의 transition 평균이 클립 지표 (leg_extension, jitter_per_clip) 와 같다."""
+    from reinforce.condition import leg_extended, leg_extension
+    from reinforce.render_k30 import frame_jitter
+    from src.evaluation.metrics import jitter_per_clip
+    skel, offsets, x_gt, rot, root = _motion_x_raw(T=20)
+    gpos = _fk(x_gt, offsets, skel)
+    fr = slice(6, 15)
+    # 다리 하나를 거의 끝까지 펴진 길이로 만든 프레임이 생기도록 비율을 낮춰 참/거짓이 섞이게 한다
+    for ratio in (0.995, 0.9, 0.8):
+        ext = leg_extended(gpos, offsets, skel, ratio)                                   # (1, T, 2)
+        assert ext.shape == (1, 20, 2) and ext.dtype == torch.bool
+        assert torch.allclose(ext[:, fr].float().mean(dim=(1, 2)), leg_extension(gpos, offsets, skel, fr, ratio))
+    fj = frame_jitter(gpos[0])
+    assert np.isnan(fj[0]) and np.isnan(fj[-1])
+    assert np.isclose(fj[fr].mean(), float(jitter_per_clip(gpos, fr)[0]), atol=1e-9)
+
+
+def test_select_clips_rules():
+    """K30: quantile 은 백분위수에 가장 가까운 클립, max / min, 동점이면 작은 번호, 같은 클립은 한 항목에 합친다."""
+    from reinforce.render_k30 import select_clips
+    a = {"p__m": np.array([0.0, 5.0, 1.0, 5.0, 2.0, 3.0, -4.0]), "b__m": np.zeros(7)}
+    rules = [{"name": "q50", "metric": "m", "primary": "p", "baseline": "b", "kind": "quantile", "q": 50},
+             {"name": "hi", "metric": "m", "primary": "p", "baseline": "b", "kind": "max"},
+             {"name": "lo", "metric": "m", "primary": "p", "baseline": "b", "kind": "min"},
+             {"name": "lo_rev", "metric": "m", "primary": "b", "baseline": "p", "kind": "max"}]
+    got = select_clips(a, rules)
+    assert [g["idx"] for g in got] == [4, 1, 6]                  # 중앙값 2.0 → 4, 최대 5 의 첫 번째 → 1, 최소 → 6
+    assert got[2]["rules"] == ["lo", "lo_rev"] and got[2]["diff"] == {"lo": -4.0, "lo_rev": 4.0}
+    with pytest.raises(ValueError):
+        select_clips(a, [{**rules[0], "kind": "median"}])

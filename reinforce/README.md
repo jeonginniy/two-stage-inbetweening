@@ -8,6 +8,7 @@
 같은 날 발 → 몸 출력에 후처리 + 마지막 IK 를 더한 시험을 했다 (K24 설계, 결과 K25, `eval_k22.py --section k24` · `analyze_k24.py`).
 이어서 후처리를 ramp 로 바꾼 시험을 했다 (K26 설계, 결과 K27, `eval_k22.py --section k26` · `analyze_k26.py`).
 마지막으로 공식 Two-stage 에도 같은 ramp + IK 를 준 기준선과 비교했다 (K28 설계, 결과 K29, `eval_k22.py --section k28` · `analyze_k28.py`).
+그 두 방법을 나란히 놓은 영상을 만들었다 (K30 설계, 결과 K31, `render_k30.py`).
 
 모든 명령은 프로젝트 루트에서, `.venv` 를 켜고 `export TSI_ENV=lab` 한 뒤 실행한다.
 설정은 `configs/eval/reinforce.yaml` (방법, 길이, 체크포인트, 미끄러짐 비율, bootstrap) + `configs/eval/lengths.yaml` (평가셋, L2P 통계, F4).
@@ -109,6 +110,17 @@ python reinforce/analyze_k28.py              # → outputs/reinforce/k28/tables/
 # E1 t30: V12 True (실패: 없음)
 ```
 
+### 영상 비교 (K30, K31)
+
+GT / 공식 + ramp + IK / 발 → 몸 + ramp + IK 세 칸과 프레임별 떨림 · 펴진 다리 수 그래프 (0.5 배속). 클립은 K30 규칙 (L2P 차이의 10 · 50 · 90 백분위수,
+다리 펴짐 · 떨림 차이의 양쪽 극단) 으로 `k28/perclip` 에서 고른다. 설정은 `configs/viz/reinforce_k30.yaml` 이다.
+
+```bash
+python reinforce/render_k30.py --select-only   # 고른 클립만 (영상 없음)
+python reinforce/render_k30.py                 # → outputs/videos/reinforce_k30/trans<t>/<규칙>_<클립>.mp4, selection.csv (약 1.5 분)
+# outputs/videos/reinforce_k30/trans030/legext_max_obstacles2_subject5_760.mp4  (perclip 과의 최대 차이 3.3e-06)
+```
+
 ### 공식 Two-stage 내보내기 (3 번)
 
 공식 저장소 파일은 고치지 않는다. 새 스크립트는 clone 의 `ext/` 안에만 둔다 (CLAUDE.md 의 비교용 예외).
@@ -128,7 +140,7 @@ cd ~/projects/motion_inbetweening
 python reinforce/analyze.py | grep "README 확인"
 # README 확인: 8/8 칸이 4 자리까지 같음
 pytest tests/test_reinforce.py -q
-# 24 passed
+# 26 passed
 ```
 
 `eval_all.py` 는 공식 포즈를 내 정답 창에 끼울 때 정답과 경계 프레임 차이가 허용치 (`reinforce.yaml` `official.tol_*`)
@@ -144,12 +156,13 @@ pytest tests/test_reinforce.py -q
 | `analyze.py` | 주 표, README 확인, 발 오차 분해, 동작별 (A3), paired bootstrap (A4) |
 | `diag_short.py` | 정답 발 trans 5 이상 현상 진단 (A6): 창 길이 · target 뒤 발 · 후처리 · best vs last · val 곡선 |
 | `control.py` | 발 궤적 조건 제어 주장 (K20): 정답 발 조건의 추적 오차, 기준선 대비 bootstrap, 길이별 판정, 동작별 |
-| `condition.py` | 사후 IK 기준선 (`ik_to_feet`, 두 다리 IK + 발 방향, 루트 이동 선택), 발자국 편집 (`footstep_weights`, `edit_feet`), 다리 펴짐 비율 (K22) |
+| `condition.py` | 사후 IK 기준선 (`ik_to_feet`, 두 다리 IK + 발 방향, 루트 이동 선택), 발자국 편집 (`footstep_weights`, `edit_feet`), 다리 펴짐 비율 (K22) 과 프레임별 펴짐 (`leg_extended`, K30) |
 | `eval_k22.py` | K22 E1 (IK 기준선) · E2 (옮긴 발) 의 클립별 지표 (GPU); `--section k24` 는 발 → 몸 후처리 · 마지막 IK 변형도 계산 (K24), `--section k26` 은 + ramp → IK 와 경계별 점프 (K26), `--section k28` 은 바탕에도 같은 ramp → IK (`ramp_raw`, `base_variants`, K28) |
 | `analyze_k22.py` | K22 표, bootstrap (K7 과 같은 표본), 판정 V1–V4, K21 값과 같은지 확인 |
 | `analyze_k24.py` | K24 표, bootstrap, 판정 V5–V8 (비열등 `noninferior` 포함), K23 값과 같은지 확인 (`check_same`) |
 | `analyze_k26.py` | K26 표, bootstrap, 판정 V9–V11, 경계별 점프 표, K25 값과 같은지 확인 |
 | `analyze_k28.py` | K28 표, bootstrap, 판정 V12 · V13, 같은 처리끼리 경계 점프 확인 (`same_bjump.csv`), K27 값과 같은지 확인 |
+| `render_k30.py` | K30 영상: 규칙으로 클립 고르기 (`select_clips`), 클립별 계산 (평가와 같은 함수), 펴진 다리 강조 · 떨림 그래프, perclip 값과 같은지 확인 |
 
 표준 미끄러짐 비율 (GMD / CondMDI 정의, 30 fps 적용) 은 `src/evaluation/metrics.skating_ratio_per_clip` 에 있다 (K8).
 기존 F4 지표 (`MetricAccumulator`) 는 바꾸지 않았다.

@@ -28,6 +28,7 @@
 - 2026-12-23: 그 약점 (경계 점프, 발 위치) 을 학습 없이 고치는 후처리 + 마지막 IK 를 결과 전에 설계해 커밋하고 (K24, `0278124`) 돌렸다 (K25).
   경계 점프가 남아서, 후처리를 ramp 로 바꾼 시험을 다시 결과 전에 설계해 커밋하고 (K26, `4a532da`) 돌렸다 (K27). ramp 값은 K25 에서 이미 봤고, 그 사실을 K26 에 적었다.
 - 2026-12-23: K27 에서 기준선에 같은 후처리를 주지 않은 설계 실수를 찾았다. 공식 Two-stage 에도 같은 ramp + IK 를 준 기준선을 결과 전에 설계해 커밋하고 (K28, `ec109ea`) 돌렸다 (K29).
+- 2026-12-23: K29 의 두 방법을 나란히 놓은 영상 14 개를 만들었다. 클립 고르는 규칙은 영상 전에 커밋했다 (K30 `f840f8a`, 결과 K31, C11). 영상 판단은 아직 없다.
 - 학습은 하지 않았다. 새 추론은 IK, 옮긴 발 조건, 후처리뿐이다 (`reinforce/eval_k22.py`, 약 1 분).
 
 **방법** `f2b_gt` (발 → 몸):
@@ -197,14 +198,14 @@ IK 기준선, 옮긴 발, 후처리 + 마지막 IK (mean, ramp), 같은 후처�
 10. ramp 는 발 → 몸 을 보고 고른 후처리다. 공식 Two-stage 의 원래 조건은 Detail 출력 후처리 없음이다. 지표마다 공식 쪽에 유리한 기준선을 골라도 (L2P 는 ramp + IK 0.698, 다리 펴짐은 후처리 없는 IK 4.03 %, trans 30) 발 → 몸 (0.602, 1.34 %) 이 낫다. 하지만 기준선마다 가장 잘 맞는 후처리를 찾지는 않았다.
 
 **다음 단계** (각 실험은 결과 전에 K 절에 설계를 적고, 학습이 필요하면 승인 뒤에 돌린다):
-1. 영상 비교: 발 → 몸 + ramp + IK 와 공식 Two-stage + ramp + IK 를 나란히 놓고, 다리 펴짐과 떨림 차이가 눈에 보이는지 본다 (학습 없음).
+1. 영상 판단: K30 규칙으로 고른 14 개 영상 (`outputs/videos/reinforce_k30/`, C11) 에서 다리 펴짐 · 떨림 차이가 눈에 보이는지 보고 K31 에 적는다.
 2. 옮긴 발을 개선하고 (낮은 프레임도 고정), 미끄러짐 비교를 다시 한다.
 3. 희소 발자국 조건으로 몸 모델을 다시 학습한다 (약 5.7 시간).
 (K23 의 다음 단계 1 · 2 = 마지막 IK, 후처리는 K24 – K27 에서, 같은 후처리 기준선은 K28 · K29 에서 했다.)
 
 ## 근거 자세히
 
-C1–C5 = K21 (`outputs/reinforce/control/tables.md`), C6–C7 = K23 (`outputs/reinforce/k22/tables/tables.md`), C8 = K25 (`outputs/reinforce/k24/tables/tables.md`), C9 = K27 (`outputs/reinforce/k26/tables/tables.md`), C10 = K29 (`outputs/reinforce/k28/tables/tables.md`).
+C1–C5 = K21 (`outputs/reinforce/control/tables.md`), C6–C7 = K23 (`outputs/reinforce/k22/tables/tables.md`), C8 = K25 (`outputs/reinforce/k24/tables/tables.md`), C9 = K27 (`outputs/reinforce/k26/tables/tables.md`), C10 = K29 (`outputs/reinforce/k28/tables/tables.md`), C11 = K31 (`outputs/videos/reinforce_k30/selection.csv`).
 
 ### C1. 추적: 출력 전신의 발이 준 발을 얼마나 따르나
 
@@ -475,6 +476,38 @@ K26 의 방법은 같은 실행에서 다시 계산했고, K27 의 클립별 배
 - 비율이 넘은 경우는 trans 30 fwd30, 45 lat30 · fwd30 의 3 개다.
 - IK 가 옮긴 발에 다 닿지 못해 덜 미끄러지는 V8 의 모양 그대로다.
 - trans 15 의 10 cm 편집 두 경우가 새로 성립한 것은 ramp 로 기준선의 다리 펴짐이 늘었기 때문이다 (lat10: 1.87 → 2.39 %, 발 → 몸 1.24 %).
+
+### C11. 영상 비교 (K30 설계 `f840f8a`, 결과 K31)
+
+화면: GT / 공식 Two-stage + ramp + IK / 발 → 몸 + ramp + IK 세 칸 (같은 카메라, 0.5 배속). 방법 칸에 GT 를 회색으로 겹치고 준 발을 초록 점으로 그렸다.
+펴진 다리 (K22 기준) 는 자홍색으로 덧그렸다. 아래에는 프레임별 떨림과 펴진 다리 수 그래프가 있다.
+
+클립 고르는 규칙 (영상 전에 고정, trans 30 · 45 각각, K28 의 클립별 값만 씀):
+- L2P 차이 (발 → 몸 − 공식) 의 10 · 50 · 90 백분위수에 가장 가까운 클립 (발 → 몸 유리 / 보통 / 공식 유리)
+- 다리 펴짐 차이의 양쪽 극단, 떨림 차이의 양쪽 극단
+
+| trans | 규칙 | 클립 | 위치 오차 cm: 공식 / 발 → 몸 | 다리 펴짐 %: 공식 / 발 → 몸 (GT) | 떨림: 공식 / 발 → 몸 (GT) |
+|---|---|---|---|---|---|
+| 30 | L2P p10 | jumps1_subject5_240 | 5.6 / 3.5 | 6.7 / 0.0 (0.0) | 2.15 / 1.94 (1.91) |
+| 30 | L2P p50 | jumps1_subject5_200 | 3.5 / 3.2 | 0.0 / 0.0 (0.0) | 1.92 / 2.05 (2.02) |
+| 30 | L2P p90 | obstacles6_subject5_6680 | 2.8 / 3.7 | 0.0 / 0.0 (0.0) | 0.49 / 0.72 (0.54) |
+| 30 | 다리 펴짐 최대 | obstacles2_subject5_760 | 13.3 / 2.6 | 46.7 / 0.0 (0.0) | 1.62 / 1.69 (1.59) |
+| 30 | 다리 펴짐 최소 | pushAndStumble1_subject5_280 | 0.3 / 0.5 | 0.0 / 46.7 (38.3) | 0.02 / 0.03 (0.01) |
+| 30 | 떨림 최대 | dance2_subject5_5640 | 7.4 / 5.3 | 31.7 / 0.0 (0.0) | 1.05 / 1.68 (1.50) |
+| 30 | 떨림 최소 | jumps1_subject5_7160 | 10.1 / 5.9 | 21.7 / 0.0 (0.0) | 2.78 / 1.00 (0.93) |
+| 45 | L2P p10 | obstacles2_subject5_7200 | 10.0 / 5.4 | 14.4 / 11.1 (0.0) | 0.56 / 0.47 (0.35) |
+| 45 | L2P p50 | dance2_subject5_1560 | 11.5 / 9.3 | 10.0 / 3.3 (0.0) | 0.97 / 1.19 (1.35) |
+| 45 | L2P p90 | obstacles1_subject5_3800 | 4.4 / 4.8 | 18.9 / 7.8 (0.0) | 0.80 / 0.84 (0.74) |
+| 45 | 다리 펴짐 최대 | obstacles2_subject5_6200 | 14.4 / 6.7 | 52.2 / 0.0 (0.0) | 1.35 / 1.10 (1.15) |
+| 45 | 다리 펴짐 최소 | pushAndStumble1_subject5_280 | 0.4 / 1.0 | 25.6 / 86.7 (25.6) | 0.02 / 0.04 (0.01) |
+| 45 | 떨림 최대 | walk1_subject5_4520 | 12.7 / 10.3 | 13.3 / 0.0 (0.0) | 0.95 / 2.29 (0.82) |
+| 45 | 떨림 최소 | aiming2_subject5_8520 | 61.8 / 20.0 | 61.1 / 17.8 (0.0) | 7.77 / 2.37 (2.27) |
+
+- 클립 하나씩 다시 계산한 값은 K28 의 클립별 값과 같다 (최대 차이 1.1e-5). 경계 점프는 14 클립 모두 두 방법이 같다.
+- 14 클립 중 다리 펴짐은 공식이 많은 클립 10, 같음 2, 발 → 몸 이 많은 클립 2 다. 떨림은 발 → 몸 이 큰 클립 9, 작은 클립 5 다.
+- 다리 펴짐 최소 클립은 거의 서 있는 동작이라 GT 도 다리를 편 프레임이 많다. 0.995 기준 근처에서 작은 차이로 뒤집히는 경우라, "낮을수록 좋다" 판정이 맞지 않는 예다 (한계 8).
+- trans 45 떨림 최소 클립은 공식 쪽이 크게 실패한 클립이다 (위치 오차 62 cm). trans 45 떨림 최대 클립에서 발 → 몸 의 떨림은 GT 의 2.8 배다.
+- 영상에서 차이가 눈에 보이는지는 아직 판단하지 않았다 (K31 에 적을 예정).
 
 # 2부. 원래 주장 검증 기록 (A·B 단계, K1–K19)
 
@@ -956,10 +989,11 @@ python reinforce/eval_k22.py --section k26   # 1부 (K26): + ramp 후처리 → 
 python reinforce/analyze_k26.py         # K27 표·bootstrap·판정 → outputs/reinforce/k26/tables/ (약 15 초)
 python reinforce/eval_k22.py --section k28   # 1부 (K28): 같은 후처리 기준선 (공식 + ramp + IK) → outputs/reinforce/k28/perclip/ (GPU 약 2.5 분)
 python reinforce/analyze_k28.py         # K29 표·bootstrap·판정 → outputs/reinforce/k28/tables/ (약 20 초)
-pytest                                  # 161 passed, 4 skipped
+python reinforce/render_k30.py          # K30 영상 14 개 → outputs/videos/reinforce_k30/ (약 1.5 분, --select-only 는 고른 클립만)
+pytest                                  # 163 passed, 4 skipped
 ```
 
-- 설계: `docs/assumptions.md` K1–K9, K14–K15, K18, K20 (사후 주장), K22 (IK 기준선 · 옮긴 발, 결과 전 `f3b3dc6`), K24 (후처리 · 마지막 IK, 결과 전 `0278124`), K26 (ramp 후처리 + IK, 결과 전 `4a532da`), K28 (같은 후처리 기준선, 결과 전 `ec109ea`). 결과 요약: K10–K13, K16–K17, K19, K21, K23, K25, K27, K29.
+- 설계: `docs/assumptions.md` K1–K9, K14–K15, K18, K20 (사후 주장), K22 (IK 기준선 · 옮긴 발, 결과 전 `f3b3dc6`), K24 (후처리 · 마지막 IK, 결과 전 `0278124`), K26 (ramp 후처리 + IK, 결과 전 `4a532da`), K28 (같은 후처리 기준선, 결과 전 `ec109ea`), K30 (영상 비교, 영상 전 `f840f8a`). 결과 요약: K10–K13, K16–K17, K19, K21, K23, K25, K27, K29, K31.
 - 1부 표: `outputs/reinforce/control/{tables.md, summary.csv, bootstrap.csv, verdict.csv, category.csv}`, `outputs/reinforce/k22/tables/{tables.md, check.csv, e1_*.csv, e2_*.csv}`, `outputs/reinforce/k24/tables/`, `outputs/reinforce/k26/tables/`, `outputs/reinforce/k28/tables/` (같은 파일 구성, k28 은 `same_bjump.csv` 추가).
 - 자동 생성 표 (모든 지표·길이·기준선): `outputs/reinforce/tables/{tables.md, main.csv, decomp.csv, category.csv, bootstrap.csv, readme_check.csv}`.
 - 공식 실행 기록: `~/projects/motion_inbetweening/ext/RUNBOOK_ko.md` §12, 로그 `ext/logs/reinforce_export.log`.
