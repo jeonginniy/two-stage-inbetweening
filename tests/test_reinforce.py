@@ -18,6 +18,9 @@
    10) 후처리 · 마지막 IK 판정 (K24, reinforce/analyze_k24.py): 비열등 = 클립·파일 CI 상한 둘 다 < 여유 × 기준선 값
    11) 경계별 점프 (K26, reinforce/condition.boundary_jump_parts): 두 값의 평균 = 기존 경계 점프 (J8),
        context · target 이 정답이면 첫 · 마지막 transition 프레임의 관절 평균 위치 오차. 변형 이름 설정 (eval_k22.variant_names)
+   12) 같은 후처리 기준선 (K28, eval_k22.ramp_raw · base_variants): 정규화 → ramp → 되돌림 = 정규화 없이 ramp,
+       바탕 출력이 달라도 ramp (+ IK, 루트 이동 + IK) 뒤 첫 · 마지막 transition 프레임이 같다 (K27 해석의 근거),
+       접미사 설정 (eval_k22.base_variant_names)
 
 실행: pytest tests/test_reinforce.py -v
 """
@@ -445,3 +448,38 @@ def test_variant_names_config():
     assert variant_names({"f2b_variants": ["f2b_gt_ramp_ik"]}) == ["f2b_gt_ramp_ik"]
     with pytest.raises(ValueError):
         variant_names({"f2b_variants": ["f2b_gt_typo"]})
+
+
+def test_base_ramp_variants_same_boundaries():
+    """K28: ramp_raw 는 정규화와 순서를 바꿔도 같고, 바탕이 달라도 ramp · ramp_ik · ramp_rik 의 경계 프레임 위치가 같다."""
+    from foot_only.data import foot_indices
+    from reinforce.eval_k22 import BASE_VARIANTS, base_variant_names, base_variants, ramp_raw
+    from src.data.representation import ZScoreNormalizer
+    from src.training.context_inputs import postprocess
+    skel, offsets, x_gt, rot, root = _motion_x_raw(T=20)
+    D = x_gt.shape[-1]
+    spec = TransitionSpec(context_len=6, target_idx=15)                   # transition [6, 15), target+1 = 16 < 20
+    fr = spec.seq_slice
+    g = torch.Generator().manual_seed(1)
+    norm = ZScoreNormalizer(torch.randn(D, generator=g, dtype=x_gt.dtype),
+                            torch.rand(D, generator=g, dtype=x_gt.dtype) + 0.5)
+    fidx = foot_indices(skel)
+    feet = _fk(x_gt, offsets, skel)[:, :, fidx]                            # 준 발 = 정답 발
+    outs = []
+    for seed in (2, 3):                                                    # 서로 다른 두 바탕 (transition 만 틀림)
+        rot_b = rot.clone()
+        rot_b[:, fr] = random_rotations((1, 9, rot.shape[2]), seed=seed, max_mid_deg=25.0) @ rot[:, fr]
+        root_b = root.clone()
+        root_b[:, fr] += torch.randn(1, 9, 3, generator=g, dtype=root.dtype) * 3.0
+        xb = encode_pose(root_b, rot_b)
+        rb = ramp_raw(xb, norm, norm.normalize(x_gt), spec)
+        assert torch.allclose(rb, postprocess(xb, x_gt, spec, mode="ramp"), atol=1e-9)   # 정규화와 순서 무관
+        outs.append(base_variants(rb, offsets, skel, fr, feet, BASE_VARIANTS))
+    for v in BASE_VARIANTS:
+        ga, gb = _fk(outs[0][v], offsets, skel), _fk(outs[1][v], offsets, skel)
+        for f in (fr.start, fr.stop - 1):                                  # 첫 · 마지막 transition 프레임
+            assert (ga[:, f] - gb[:, f]).norm(dim=-1).max() < 1e-6, (v, f)
+        assert (ga[:, fr.start + 3] - gb[:, fr.start + 3]).norm(dim=-1).max() > 1e-2   # 가운데는 바탕마다 다름
+    assert base_variant_names({}) == [] and base_variant_names({"base_variants": ["ramp_ik"]}) == ["ramp_ik"]
+    with pytest.raises(ValueError):
+        base_variant_names({"base_variants": ["post_ik"]})

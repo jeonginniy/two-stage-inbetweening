@@ -35,10 +35,18 @@ K26 (--section k26, 설정 k26 = k22 + f2b_variants 목록 + bjump_parts): 위 �
     E1 의 모든 방법에 경계별 점프 "<방법>__bjump_s" (시작 경계), "<방법>__bjump_e" (끝 경계) 도 저장한다.
     출력은 outputs/reinforce/<k26.out>/perclip/ (analyze_k26 이 K25 값과 같은지 확인).
 
+K28 (--section k28, 설정 k28 = k26 + base_variants): 같은 후처리 기준선. 바탕 b (k22.bases) 마다
+      <b>_ramp     = 바탕 출력을 정규화 → ramp 후처리 (J5) → 되돌림   (f2b_gt_ramp 와 같은 경로)
+      <b>_ramp_ik  = ik_to_feet(<b>_ramp, 준 발)                      (K28 주 기준선: f2b_gt_ramp_ik 와 같은 처리 순서)
+      <b>_ramp_rik = ik_to_feet(<b>_ramp, 준 발, root_shift)
+    E2 (옮긴 발) 에서는 IK 를 한 두 종만 옮긴 발에 맞춘다 (ramp 자체는 발과 무관).
+    출력은 outputs/reinforce/<k28.out>/perclip/ (analyze_k28 이 K27 값과 같은지 확인).
+
 실행 (프로젝트 루트, GPU, 학습이 돌고 있지 않을 때, 약 1–2 분):
     python reinforce/eval_k22.py                    # K22
     python reinforce/eval_k22.py --section k24      # K24
     python reinforce/eval_k22.py --section k26      # K26
+    python reinforce/eval_k22.py --section k28      # K28
 """
 from __future__ import annotations
 
@@ -77,6 +85,7 @@ from src.evaluation.metrics import (  # noqa: E402
 SET = "official"
 F2B_VARIANTS = ("f2b_gt_post", "f2b_gt_ramp", "f2b_gt_ik", "f2b_gt_post_ik")   # K24 (f2b_variants: true)
 ALL_F2B_VARIANTS = F2B_VARIANTS + ("f2b_gt_ramp_ik",)                             # K26 까지 고를 수 있는 변형
+BASE_VARIANTS = ("ramp", "ramp_ik", "ramp_rik")      # K28: 바탕 (공식 · 우리 Two-stage) 에 붙는 접미사
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,9 +93,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lengths", type=int, nargs="+", default=None, help="기본: k22.e1_lengths ∪ e2_lengths")
     ap.add_argument("--batch-size", type=int, default=None)
     ap.add_argument("--device", default=None)
-    ap.add_argument("--section", default="k22", choices=["k22", "k24", "k26"],
+    ap.add_argument("--section", default="k22", choices=["k22", "k24", "k26", "k28"],
                     help="reinforce.yaml 의 설정 절 (k22 = K22, k24 = K24: 발 → 몸 후처리 · 마지막 IK 변형 추가, "
-                         "k26 = K26: + ramp 후처리 → IK, 경계별 점프)")
+                         "k26 = K26: + ramp 후처리 → IK, 경계별 점프, k28 = K28: 기준선에도 같은 ramp → IK)")
     return ap.parse_args()
 
 
@@ -159,6 +168,37 @@ def f2b_variants(x: dict, y: Tensor, run, pb, spec, feet: Tensor, names=F2B_VARI
     return {n: make[n]() for n in names}
 
 
+def base_variant_names(kc: dict) -> list[str]:
+    """설정 base_variants (K28) 를 접미사 목록으로: 없음 → [], 목록 → 그 목록 (BASE_VARIANTS 안에서)."""
+    v = kc.get("base_variants") or []
+    bad = [n for n in v if n not in BASE_VARIANTS]
+    if bad:
+        raise ValueError(f"base_variants 에 모르는 접미사 {bad} (가능: {list(BASE_VARIANTS)})")
+    return list(v)
+
+
+def ramp_raw(x_raw: Tensor, norm, x_gt: Tensor, spec) -> Tensor:
+    """K28: 정규화 전 출력 x_raw (B, L, D) 에 ramp 후처리 (J5) 를 f2b_gt_ramp 와 같은 경로로 한다.
+
+    정규화 (norm.normalize) → postprocess(·, x_gt, spec, mode="ramp") → norm.denormalize.
+    x_gt (B, L, D) 는 정규화된 정답 (pb.x_gt). 후처리의 외삽 계수 합이 1 이라 정규화 (차원별 아핀) 와
+    순서를 바꿔도 값은 같다 (부동소수 반올림만 다름).
+    출력:  (B, L, D) 정규화 전
+    """
+    return norm.denormalize(postprocess(norm.normalize(x_raw), x_gt, spec, mode="ramp"))
+
+
+def base_variants(ramp: Tensor, offsets: Tensor, skel, s: slice, feet: Tensor, names) -> dict:
+    """K28: 이미 ramp 한 바탕 출력 ramp (B, L, D) 의 변형 (준 발 feet (B, L, 4, 3) 에 맞춤).
+
+    출력:  {"ramp": ramp, "ramp_ik": IK, "ramp_rik": 루트 XZ 이동 + IK} 중 names (접미사) 에 있는 것, 각 (B, L, D)
+    """
+    make = {"ramp": lambda: ramp,
+            "ramp_ik": lambda: ik_to_feet(ramp, offsets, skel, s, feet),
+            "ramp_rik": lambda: ik_to_feet(ramp, offsets, skel, s, feet, root_shift=True)}
+    return {n: make[n]() for n in names}
+
+
 def extra_metrics(gpos: Tensor, gpos_gt: Tensor, offsets: Tensor, skel, s: slice, ratio: float,
                   parts: bool = False) -> dict:
     """떨림·경계 점프 (J8) 와 다리 펴짐 (K22), 각 (B,) numpy. parts=True 면 경계별 점프 bjump_s · bjump_e 도 (K26)."""
@@ -184,6 +224,7 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
     """길이 하나의 E1 (+ E2) 클립별 배열 dict 와 공식 예측 확인 오차. section = reinforce.yaml 의 설정 절."""
     kc = rcfg[section]
     variants = variant_names(kc)                                          # K24 · K26 ([] = K22)
+    bvars = base_variant_names(kc)                                        # K28 ([] = 이전 절)
     parts = bool(kc.get("bjump_parts", False))                            # K26 경계별 점프
     run = models.ctx
     skel = run.skel
@@ -214,6 +255,9 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
             x[f"{b}_rik"] = ik_to_feet(x[b], pb.offsets, skel, s, feet_gt, root_shift=True)
         if variants:
             x.update(f2b_variants(x, y, run, pb, spec, feet_gt, variants))
+        ramps = {b: ramp_raw(x[b], run.norm, pb.x_gt, spec) for b in kc["bases"]} if bvars else {}
+        for b, rb in ramps.items():
+            x.update({f"{b}_{v}": xv for v, xv in base_variants(rb, pb.offsets, skel, s, feet_gt, bvars).items()})
         body, feet = {}, {}
         for m, xr in x.items():
             grot, gpos = global_rot_pos(xr, pb.offsets, skel, run.layout)
@@ -250,6 +294,9 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
             for b in kc["bases"]:
                 xe[f"{b}_ik"] = ik_to_feet(x[b], pb.offsets, skel, s, feet_e)
                 xe[f"{b}_rik"] = ik_to_feet(x[b], pb.offsets, skel, s, feet_e, root_shift=True)
+            e2_bvars = [v for v in bvars if v != "ramp"]                    # ramp 자체는 발과 무관 → E2 에서 뺌
+            for b, rb in ramps.items():
+                xe.update({f"{b}_{v}": xv for v, xv in base_variants(rb, pb.offsets, skel, s, feet_e, e2_bvars).items()})
             for m, xr in xe.items():
                 gpos = global_rot_pos(xr, pb.offsets, skel, run.layout)[1]
                 fo = gpos[:, :, fidx]
@@ -265,7 +312,7 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
                     put(f"e2_{name}__{m}__{k}", v)
                 put(f"e2_{name}__{m}__jitter", jitter_per_clip(gpos, s).cpu().numpy())
                 put(f"e2_{name}__{m}__leg_ext", leg_extension(gpos, pb.offsets, skel, s, ratio).cpu().numpy())
-    methods = ["off_two_stage", "two_stage", "f2b_gt"] + ikm + variants
+    methods = ["off_two_stage", "two_stage", "f2b_gt"] + ikm + variants + [f"{b}_{v}" for b in kc["bases"] for v in bvars]
     return {k: np.concatenate(v) for k, v in acc.items()}, dict(off.max_err), methods
 
 
