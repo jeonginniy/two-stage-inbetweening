@@ -53,16 +53,17 @@ def noninferior(r: dict, margin: float) -> bool:
     return r["ci_hi"] < lim and r["ci_hi_file"] < lim
 
 
-def check_k23(pc: dict, ref_dir: Path) -> list[dict]:
-    """K23 결과 (outputs/reinforce/k22/perclip) 의 모든 숫자 배열이 K24 파일에도 같은 값으로 있는지.
+def check_same(pc: dict, ref_dir: Path) -> list[dict]:
+    """앞 실험의 클립별 파일 (ref_dir/official_t<trans>.npz) 의 모든 숫자 배열이 지금 파일 pc 에도 같은 값으로 있는지.
 
-    K22 의 방법 (공식 · 우리 Two-stage, IK 네 종, f2b_gt) 은 K24 실행에서 다시 계산되므로 차이가 0 이어야 한다.
+    K24: ref = K23 (outputs/reinforce/k22/perclip). K22 의 방법은 K24 실행에서 다시 계산되므로 차이가 0 이어야 한다.
+    K26: ref = K25 (outputs/reinforce/k24/perclip). 출력: [{"trans", "key", "max_abs_diff"}]
     """
     rows = []
     for t, a in pc.items():
         p = ref_dir / f"official_t{t}.npz"
         if not p.exists():
-            raise FileNotFoundError(f"{p} 가 없습니다 (python reinforce/eval_k22.py).")
+            raise FileNotFoundError(f"{p} 가 없습니다 (앞 실험의 eval_k22.py 를 먼저 실행).")
         with np.load(p, allow_pickle=False) as f:
             for k in f.files:
                 if f[k].dtype.kind not in "fiub":
@@ -94,7 +95,7 @@ def main() -> None:
     od.mkdir(parents=True, exist_ok=True)
     main_ik = [f"{kc['main_base']}_ik", f"{kc['main_base']}_rik"]
     B, seed = int(bc["n"]), int(bc["seed"])
-    chk = check_k23(pc, resolve_path(f"{base_dir}/{rcfg['k22']['out']}") / "perclip")
+    chk = check_same(pc, resolve_path(f"{base_dir}/{rcfg['k22']['out']}") / "perclip")
 
     e1_methods = list(F2B) + main_ik + ["off_two_stage"]
     pairs_e1 = [("f2b_gt_post", "f2b_gt"), ("f2b_gt_ramp", "f2b_gt"), ("f2b_gt_ik", "f2b_gt"), (MAIN, "f2b_gt"),

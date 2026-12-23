@@ -30,9 +30,15 @@ K24 (--section k24, 설정 reinforce.yaml k24 = k22 + f2b_variants): E1·E2 모�
       f2b_gt_post_ik = ik_to_feet(f2b_gt_post, 준 발)   (K24 주 방법)
     출력은 outputs/reinforce/<k24.out>/perclip/. K22 방법도 같이 계산한다 (analyze_k24 가 K23 값과 같은지 확인).
 
+K26 (--section k26, 설정 k26 = k22 + f2b_variants 목록 + bjump_parts): 위 네 변형에 더해
+      f2b_gt_ramp_ik = ik_to_feet(f2b_gt_ramp, 준 발)   (K26 주 방법)
+    E1 의 모든 방법에 경계별 점프 "<방법>__bjump_s" (시작 경계), "<방법>__bjump_e" (끝 경계) 도 저장한다.
+    출력은 outputs/reinforce/<k26.out>/perclip/ (analyze_k26 이 K25 값과 같은지 확인).
+
 실행 (프로젝트 루트, GPU, 학습이 돌고 있지 않을 때, 약 1–2 분):
     python reinforce/eval_k22.py                    # K22
     python reinforce/eval_k22.py --section k24      # K24
+    python reinforce/eval_k22.py --section k26      # K26
 """
 from __future__ import annotations
 
@@ -61,7 +67,7 @@ from reinforce.common import (  # noqa: E402
     TOE_IN_FEET, BatchPred, OfficialPreds, clip_metrics, foot_batch, load_configs, load_models, out_dir,
     run_body_window, skate_cfg_frames,
 )
-from reinforce.condition import AXES, edit_feet, ik_to_feet, leg_extension  # noqa: E402
+from reinforce.condition import AXES, boundary_jump_parts, edit_feet, ik_to_feet, leg_extension  # noqa: E402
 from src.evaluation.inference import build_eval_dataset, cut_batch  # noqa: E402
 from src.training.context_inputs import postprocess  # noqa: E402
 from src.evaluation.metrics import (  # noqa: E402
@@ -69,7 +75,8 @@ from src.evaluation.metrics import (  # noqa: E402
 )
 
 SET = "official"
-F2B_VARIANTS = ("f2b_gt_post", "f2b_gt_ramp", "f2b_gt_ik", "f2b_gt_post_ik")   # K24
+F2B_VARIANTS = ("f2b_gt_post", "f2b_gt_ramp", "f2b_gt_ik", "f2b_gt_post_ik")   # K24 (f2b_variants: true)
+ALL_F2B_VARIANTS = F2B_VARIANTS + ("f2b_gt_ramp_ik",)                             # K26 까지 고를 수 있는 변형
 
 
 def parse_args() -> argparse.Namespace:
@@ -77,8 +84,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lengths", type=int, nargs="+", default=None, help="기본: k22.e1_lengths ∪ e2_lengths")
     ap.add_argument("--batch-size", type=int, default=None)
     ap.add_argument("--device", default=None)
-    ap.add_argument("--section", default="k22", choices=["k22", "k24"],
-                    help="reinforce.yaml 의 설정 절 (k22 = K22, k24 = K24: 발 → 몸 후처리 · 마지막 IK 변형 추가)")
+    ap.add_argument("--section", default="k22", choices=["k22", "k24", "k26"],
+                    help="reinforce.yaml 의 설정 절 (k22 = K22, k24 = K24: 발 → 몸 후처리 · 마지막 IK 변형 추가, "
+                         "k26 = K26: + ramp 후처리 → IK, 경계별 점프)")
     return ap.parse_args()
 
 
@@ -120,25 +128,47 @@ def f2b_with_feet(models, pb, spec, fb: FootBatch, feet: Tensor, body_window: st
     return run.norm.denormalize(y), y
 
 
-def f2b_variants(x: dict, y: Tensor, run, pb, spec, feet: Tensor) -> dict:
-    """K24: 발 → 몸 출력의 후처리 · 마지막 IK 변형 (같은 준 발 feet (B, L, 4, 3) 에 맞춤).
+def variant_names(kc: dict) -> list[str]:
+    """설정 f2b_variants 를 변형 이름 목록으로: 없음/false → [], true → K24 네 종, 목록 → 그 목록 (ALL_F2B_VARIANTS 안에서)."""
+    v = kc.get("f2b_variants", False)
+    if v is True:
+        return list(F2B_VARIANTS)
+    if not v:
+        return []
+    bad = [n for n in v if n not in ALL_F2B_VARIANTS]
+    if bad:
+        raise ValueError(f"f2b_variants 에 모르는 변형 {bad} (가능: {list(ALL_F2B_VARIANTS)})")
+    return list(v)
 
-    입력:  x["f2b_gt"] (B, L, D) 정규화 전, y (B, L, D) 같은 출력의 정규화 값
-    출력:  {"f2b_gt_post": 식 23 (mean), "f2b_gt_ramp": J5 ramp, "f2b_gt_ik": IK, "f2b_gt_post_ik": 식 23 → IK}  각 (B, L, D)
+
+def f2b_variants(x: dict, y: Tensor, run, pb, spec, feet: Tensor, names=F2B_VARIANTS) -> dict:
+    """K24 · K26: 발 → 몸 출력의 후처리 · 마지막 IK 변형 (같은 준 발 feet (B, L, 4, 3) 에 맞춤).
+
+    입력:  x["f2b_gt"] (B, L, D) 정규화 전, y (B, L, D) 같은 출력의 정규화 값, names = 돌려줄 변형 이름
+    출력:  {"f2b_gt_post": 식 23 (mean), "f2b_gt_ramp": J5 ramp, "f2b_gt_ik": IK, "f2b_gt_post_ik": 식 23 → IK,
+            "f2b_gt_ramp_ik": ramp → IK (K26)} 중 names 에 있는 것, 각 (B, L, D)
     """
     s = spec.seq_slice
     post = run.norm.denormalize(postprocess(y, pb.x_gt, spec))
-    return {"f2b_gt_post": post,
-            "f2b_gt_ramp": run.norm.denormalize(postprocess(y, pb.x_gt, spec, mode="ramp")),
-            "f2b_gt_ik": ik_to_feet(x["f2b_gt"], pb.offsets, run.skel, s, feet),
-            "f2b_gt_post_ik": ik_to_feet(post, pb.offsets, run.skel, s, feet)}
+    ramp = run.norm.denormalize(postprocess(y, pb.x_gt, spec, mode="ramp"))
+    make = {"f2b_gt_post": lambda: post,
+            "f2b_gt_ramp": lambda: ramp,
+            "f2b_gt_ik": lambda: ik_to_feet(x["f2b_gt"], pb.offsets, run.skel, s, feet),
+            "f2b_gt_post_ik": lambda: ik_to_feet(post, pb.offsets, run.skel, s, feet),
+            "f2b_gt_ramp_ik": lambda: ik_to_feet(ramp, pb.offsets, run.skel, s, feet)}
+    return {n: make[n]() for n in names}
 
 
-def extra_metrics(gpos: Tensor, gpos_gt: Tensor, offsets: Tensor, skel, s: slice, ratio: float) -> dict:
-    """떨림·경계 점프 (J8) 와 다리 펴짐 (K22), 각 (B,) numpy."""
-    return {"jitter": jitter_per_clip(gpos, s).cpu().numpy(),
-            "bjump": boundary_jump_per_clip(gpos, gpos_gt, s).cpu().numpy(),
-            "leg_ext": leg_extension(gpos, offsets, skel, s, ratio).cpu().numpy()}
+def extra_metrics(gpos: Tensor, gpos_gt: Tensor, offsets: Tensor, skel, s: slice, ratio: float,
+                  parts: bool = False) -> dict:
+    """떨림·경계 점프 (J8) 와 다리 펴짐 (K22), 각 (B,) numpy. parts=True 면 경계별 점프 bjump_s · bjump_e 도 (K26)."""
+    out = {"jitter": jitter_per_clip(gpos, s).cpu().numpy(),
+           "bjump": boundary_jump_per_clip(gpos, gpos_gt, s).cpu().numpy(),
+           "leg_ext": leg_extension(gpos, offsets, skel, s, ratio).cpu().numpy()}
+    if parts:
+        js, je = boundary_jump_parts(gpos, gpos_gt, s)
+        out.update(bjump_s=js.cpu().numpy(), bjump_e=je.cpu().numpy())
+    return out
 
 
 def skate_pair(feet: Tensor, s: slice, skate: dict, f4_height: float) -> dict:
@@ -153,7 +183,8 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
                 section: str = "k22"):
     """길이 하나의 E1 (+ E2) 클립별 배열 dict 와 공식 예측 확인 오차. section = reinforce.yaml 의 설정 절."""
     kc = rcfg[section]
-    variants = bool(kc.get("f2b_variants", False))                       # K24
+    variants = variant_names(kc)                                          # K24 · K26 ([] = K22)
+    parts = bool(kc.get("bjump_parts", False))                            # K26 경계별 점프
     run = models.ctx
     skel = run.skel
     fidx = foot_indices(skel)
@@ -182,7 +213,7 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
             x[f"{b}_ik"] = ik_to_feet(x[b], pb.offsets, skel, s, feet_gt)
             x[f"{b}_rik"] = ik_to_feet(x[b], pb.offsets, skel, s, feet_gt, root_shift=True)
         if variants:
-            x.update(f2b_variants(x, y, run, pb, spec, feet_gt))
+            x.update(f2b_variants(x, y, run, pb, spec, feet_gt, variants))
         body, feet = {}, {}
         for m, xr in x.items():
             grot, gpos = global_rot_pos(xr, pb.offsets, skel, run.layout)
@@ -192,7 +223,7 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
         w_added = False
         for m in x:
             per, npss, _ = clip_metrics(bpred, m, mean, std, q_gt, skate, f4_height)
-            per.update(extra_metrics(body[m][1], gpos_gt, pb.offsets, skel, s, ratio))
+            per.update(extra_metrics(body[m][1], gpos_gt, pb.offsets, skel, s, ratio, parts))
             for k, v in per.items():
                 put(f"{m}__{k}", v)
             put(f"npss_emd__{m}", npss[0])
@@ -201,7 +232,7 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
                 w_added = True
         for k, v in {**skate_pair(feet_gt, s, skate, f4_height),
                      **extra_metrics(gpos_gt, gpos_gt, pb.offsets, skel, s, ratio)}.items():
-            if k != "bjump":
+            if not k.startswith("bjump"):
                 put(f"gt__{k}", v)
         if not do_e2:
             continue
@@ -215,7 +246,7 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
             xe_f, ye = f2b_with_feet(models, pb, spec, fb, feet_e, bw)
             xe = {"f2b_gt": xe_f}
             if variants:
-                xe.update(f2b_variants(xe, ye, run, pb, spec, feet_e))
+                xe.update(f2b_variants(xe, ye, run, pb, spec, feet_e, variants))
             for b in kc["bases"]:
                 xe[f"{b}_ik"] = ik_to_feet(x[b], pb.offsets, skel, s, feet_e)
                 xe[f"{b}_rik"] = ik_to_feet(x[b], pb.offsets, skel, s, feet_e, root_shift=True)
@@ -234,7 +265,7 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
                     put(f"e2_{name}__{m}__{k}", v)
                 put(f"e2_{name}__{m}__jitter", jitter_per_clip(gpos, s).cpu().numpy())
                 put(f"e2_{name}__{m}__leg_ext", leg_extension(gpos, pb.offsets, skel, s, ratio).cpu().numpy())
-    methods = ["off_two_stage", "two_stage", "f2b_gt"] + ikm + (list(F2B_VARIANTS) if variants else [])
+    methods = ["off_two_stage", "two_stage", "f2b_gt"] + ikm + variants
     return {k: np.concatenate(v) for k, v in acc.items()}, dict(off.max_err), methods
 
 

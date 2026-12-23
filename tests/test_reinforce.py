@@ -16,6 +16,8 @@
     9) 발 조건 IK 기준선 · 바꾼 발 (K22, reinforce/condition.py): IK 가 닿는 목표의 발 4 관절에 도달 (다리 밖·transition 밖
        불변), 루트 이동 변형 (_rik) 이 옮긴 루트를 되돌림, 발자국 가중치 규칙 (경계 0, 디딘 구간 일정, 보간), 발 편집이 발 단위 평행이동
    10) 후처리 · 마지막 IK 판정 (K24, reinforce/analyze_k24.py): 비열등 = 클립·파일 CI 상한 둘 다 < 여유 × 기준선 값
+   11) 경계별 점프 (K26, reinforce/condition.boundary_jump_parts): 두 값의 평균 = 기존 경계 점프 (J8),
+       context · target 이 정답이면 첫 · 마지막 transition 프레임의 관절 평균 위치 오차. 변형 이름 설정 (eval_k22.variant_names)
 
 실행: pytest tests/test_reinforce.py -v
 """
@@ -417,3 +419,29 @@ def test_noninferior_needs_clip_and_file_upper_bounds_below_margin():
     assert not noninferior({**base, "ci_hi": 0.09, "ci_hi_file": 0.1}, 0.05)      # 파일 상한 = 여유
     assert not noninferior({**base, "ci_hi": 0.11, "ci_hi_file": -1.0}, 0.05)     # 클립 상한이 여유 위
     assert noninferior({**base, "ci_hi": -0.5, "ci_hi_file": -0.2}, 0.05)         # "좋다" 면 비열등도 성립
+
+
+def test_boundary_jump_parts_split_and_meaning():
+    """K26: (시작 + 끝) / 2 = boundary_jump_per_clip, 경계 밖이 정답이면 각 값 = 경계 프레임 위치 오차."""
+    from reinforce.condition import boundary_jump_parts
+    from src.evaluation.metrics import boundary_jump_per_clip
+    g = torch.Generator().manual_seed(0)
+    B, T, J = 3, 20, 22
+    gt = torch.randn(B, T, J, 3, generator=g)
+    fr = slice(10, 16)
+    pred = gt.clone()
+    pred[:, fr] += torch.randn(B, 6, J, 3, generator=g)       # transition 만 바뀜
+    js, je = boundary_jump_parts(pred, gt, fr)
+    assert torch.allclose((js + je) / 2, boundary_jump_per_clip(pred, gt, fr), atol=1e-6)
+    assert torch.allclose(js, (pred[:, 10] - gt[:, 10]).norm(dim=-1).mean(dim=-1), atol=1e-6)
+    assert torch.allclose(je, (pred[:, 15] - gt[:, 15]).norm(dim=-1).mean(dim=-1), atol=1e-6)
+
+
+def test_variant_names_config():
+    """K24 의 true = 네 변형, 목록은 그대로, 모르는 이름은 ValueError, 없으면 []."""
+    from reinforce.eval_k22 import F2B_VARIANTS, variant_names
+    assert variant_names({}) == [] and variant_names({"f2b_variants": False}) == []
+    assert variant_names({"f2b_variants": True}) == list(F2B_VARIANTS)
+    assert variant_names({"f2b_variants": ["f2b_gt_ramp_ik"]}) == ["f2b_gt_ramp_ik"]
+    with pytest.raises(ValueError):
+        variant_names({"f2b_variants": ["f2b_gt_typo"]})

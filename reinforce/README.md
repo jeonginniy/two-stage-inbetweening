@@ -6,6 +6,7 @@
 이 주장은 성립하지 않았고 (K10, K16, K19), 2026-12-22 에 주장을 "발 궤적 조건 제어" 로 바꿨다 (K20 사후, 결과 K21, `control.py`).
 2026-12-23 에 같은 발 정보를 쓰는 사후 IK 기준선과 옮긴 발 시험을 했다 (K22 설계, 결과 K23, `eval_k22.py` · `analyze_k22.py`).
 같은 날 발 → 몸 출력에 후처리 + 마지막 IK 를 더한 시험을 했다 (K24 설계, 결과 K25, `eval_k22.py --section k24` · `analyze_k24.py`).
+이어서 후처리를 ramp 로 바꾼 시험을 했다 (K26 설계, 결과 K27, `eval_k22.py --section k26` · `analyze_k26.py`).
 
 모든 명령은 프로젝트 루트에서, `.venv` 를 켜고 `export TSI_ENV=lab` 한 뒤 실행한다.
 설정은 `configs/eval/reinforce.yaml` (방법, 길이, 체크포인트, 미끄러짐 비율, bootstrap) + `configs/eval/lengths.yaml` (평가셋, L2P 통계, F4).
@@ -81,6 +82,18 @@ python reinforce/analyze_k24.py              # → outputs/reinforce/k24/tables/
 # E2 V8 성립: ['t30 lat10', 't30 fwd10']
 ```
 
+### ramp 후처리 + 마지막 IK (K26, K27)
+
+K24 의 네 변형에 `f2b_gt_ramp_ik` (ramp 후처리 → IK, 주 방법) 를 더하고, E1 의 모든 방법에 경계별 점프 `bjump_s` (시작) · `bjump_e` (끝) 를 저장한다.
+설정은 `reinforce.yaml` 의 `k26` 절 (= `k22` + `f2b_variants` 목록 + `bjump_parts: true`) 이다. 판정 V9–V11 은 K26 (결과 전에 커밋 `4a532da`) 에 있다.
+
+```bash
+python reinforce/eval_k22.py --section k26   # → outputs/reinforce/k26/perclip/ (GPU 약 2 분)
+python reinforce/analyze_k26.py              # → outputs/reinforce/k26/tables/ (약 15 초)
+# K25 와의 클립별 최대 차이: 0.00e+00 (2344 배열)
+# E1 t30: V9 True (실패: 없음), V11 True (점프 -42.5 % ✓, L2P -2.9 % ✓)
+```
+
 ### 공식 Two-stage 내보내기 (3 번)
 
 공식 저장소 파일은 고치지 않는다. 새 스크립트는 clone 의 `ext/` 안에만 둔다 (CLAUDE.md 의 비교용 예외).
@@ -100,7 +113,7 @@ cd ~/projects/motion_inbetweening
 python reinforce/analyze.py | grep "README 확인"
 # README 확인: 8/8 칸이 4 자리까지 같음
 pytest tests/test_reinforce.py -q
-# 21 passed
+# 23 passed
 ```
 
 `eval_all.py` 는 공식 포즈를 내 정답 창에 끼울 때 정답과 경계 프레임 차이가 허용치 (`reinforce.yaml` `official.tol_*`)
@@ -117,9 +130,10 @@ pytest tests/test_reinforce.py -q
 | `diag_short.py` | 정답 발 trans 5 이상 현상 진단 (A6): 창 길이 · target 뒤 발 · 후처리 · best vs last · val 곡선 |
 | `control.py` | 발 궤적 조건 제어 주장 (K20): 정답 발 조건의 추적 오차, 기준선 대비 bootstrap, 길이별 판정, 동작별 |
 | `condition.py` | 사후 IK 기준선 (`ik_to_feet`, 두 다리 IK + 발 방향, 루트 이동 선택), 발자국 편집 (`footstep_weights`, `edit_feet`), 다리 펴짐 비율 (K22) |
-| `eval_k22.py` | K22 E1 (IK 기준선) · E2 (옮긴 발) 의 클립별 지표 (GPU); `--section k24` 는 발 → 몸 후처리 · 마지막 IK 변형도 계산 (K24) |
+| `eval_k22.py` | K22 E1 (IK 기준선) · E2 (옮긴 발) 의 클립별 지표 (GPU); `--section k24` 는 발 → 몸 후처리 · 마지막 IK 변형도 계산 (K24), `--section k26` 은 + ramp → IK 와 경계별 점프 (K26) |
 | `analyze_k22.py` | K22 표, bootstrap (K7 과 같은 표본), 판정 V1–V4, K21 값과 같은지 확인 |
-| `analyze_k24.py` | K24 표, bootstrap, 판정 V5–V8 (비열등 `noninferior` 포함), K23 값과 같은지 확인 |
+| `analyze_k24.py` | K24 표, bootstrap, 판정 V5–V8 (비열등 `noninferior` 포함), K23 값과 같은지 확인 (`check_same`) |
+| `analyze_k26.py` | K26 표, bootstrap, 판정 V9–V11, 경계별 점프 표, K25 값과 같은지 확인 |
 
 표준 미끄러짐 비율 (GMD / CondMDI 정의, 30 fps 적용) 은 `src/evaluation/metrics.skating_ratio_per_clip` 에 있다 (K8).
 기존 F4 지표 (`MetricAccumulator`) 는 바꾸지 않았다.

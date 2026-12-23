@@ -12,12 +12,13 @@
     footstep_weights: 발 하나의 편집 가중치 w(k) ∈ [0, 1]. 디딘 구간은 일정 (미끄러지지 않음), 경계는 0.
     edit_feet       : 정답 발을 transition 안에서 옆 (z) / 앞 (x) 으로 d · w(k) 만큼 옮긴 "바꾼 발".
     leg_extension   : 다리가 거의 끝까지 펴진 (IK 가 닿지 않을 때 생김) 다리·프레임 비율 (자연스러움 대용 지표).
+    boundary_jump_parts : 경계 점프 (J8) 를 시작 경계와 끝 경계로 나눈 값 (K26 기술 지표). 둘의 평균 = 기존 경계 점프.
 
 좌표: 모두 정렬 좌표 (마지막 context 프레임의 루트 XZ = 0, +X 방향, Y 위, cm). 발 4 관절 순서는
       foot_only.data.FOOT_JOINT_NAMES = [LeftFoot, LeftToe, RightFoot, RightToe] (발목, 발가락).
 shape: B = 배치, L = 창 길이 (ctx + trans + 2), J = 22, D = 135.
 
-쓰는 곳: reinforce/eval_k22.py, tests/test_reinforce.py
+쓰는 곳: reinforce/eval_k22.py, tests/test_reinforce.py (boundary_jump_parts 는 K26)
 """
 from __future__ import annotations
 
@@ -175,3 +176,23 @@ def leg_extension(gpos: Tensor, offsets: Tensor, skel: Skeleton, frames: slice, 
         d = (gpos[:, frames, hip] - gpos[:, frames, ankle]).norm(dim=-1)                      # (B, n)
         out.append((d >= ratio * reach[:, None]).float())
     return torch.cat(out, dim=1).mean(dim=1)
+
+
+def boundary_jump_parts(gpos_pred: Tensor, gpos_gt: Tensor, frames: slice) -> tuple[Tensor, Tensor]:
+    """경계 점프 (J8, cm/frame) 를 두 경계로 나눈 값 [결정 K26].
+
+    src.evaluation.metrics.boundary_jump_per_clip 과 같은 계산이고, 평균하지 않고 두 경계를 따로 돌려준다.
+        시작: (g_s − g_{s−1})_예측 − (g_s − g_{s−1})_정답,  끝: (g_e − g_{e−1})_예측 − (g_e − g_{e−1})_정답
+        관절별 L2 → 관절 평균.
+    context (s − 1) 와 target (e) 프레임이 정답과 같으면, 시작 값 = 첫 transition 프레임의 관절 평균 위치 오차,
+    끝 값 = 마지막 transition 프레임의 관절 평균 위치 오차다.
+
+    입력:  gpos_pred, gpos_gt (B, T, J, 3), frames = transition 구간 [s, e)
+    출력:  (시작 (B,), 끝 (B,))
+    """
+    s, e = frames.start, frames.stop
+    out = []
+    for a, b in ((s - 1, s), (e - 1, e)):
+        d = (gpos_pred[:, b] - gpos_pred[:, a]) - (gpos_gt[:, b] - gpos_gt[:, a])   # (B, J, 3)
+        out.append(d.norm(dim=-1).mean(dim=-1))
+    return out[0], out[1]

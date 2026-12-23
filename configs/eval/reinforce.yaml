@@ -107,6 +107,15 @@ k24:
   f2b_variants: true                    # f2b_gt_post (식 23), f2b_gt_ramp (J5, 참고), f2b_gt_ik, f2b_gt_post_ik
   noninf_margin: 0.05                   # "나쁘지 않다" = 클립·파일 CI 상한 < 이 값 × 기준선 값
 
+# 경계 점프 줄이기: 발 → 몸 + ramp 후처리 + 마지막 IK [결정 K26] (eval_k22.py --section k26 → analyze_k26.py, outputs/reinforce/k26/)
+# k22 설정을 물려받고, K24 의 네 변형 + f2b_gt_ramp_ik (주 방법) 을 계산한다. 판정 정의는 K24 와 같다.
+k26:
+  <<: *k22
+  out: k26
+  f2b_variants: [f2b_gt_post, f2b_gt_ramp, f2b_gt_ik, f2b_gt_post_ik, f2b_gt_ramp_ik]
+  bjump_parts: true                     # E1 의 모든 방법에 경계별 점프 bjump_s (시작) · bjump_e (끝) 저장 (기술 지표)
+  noninf_margin: 0.05                   # K24 와 같음
+
 # 짧은 구간 이상 진단 [결정 K9]
 diag_short:
   lengths: [5, 15, 30]
