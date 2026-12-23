@@ -82,7 +82,7 @@ control:
   baselines: [off_two_stage, two_stage, ctx_post, off_ctx_post]
 
 # 발 조건 IK 기준선 + 바꾼 발 시험 [결정 K22] (reinforce/eval_k22.py → analyze_k22.py, outputs/reinforce/k22/)
-k22:
+k22: &k22
   out: k22                              # outputs/reinforce/<out>/
   body_window: train_hold               # f2b_gt 의 창 규칙 (K14, K20 과 같음)
   bases: [off_two_stage, two_stage]     # IK 를 얹을 바탕. 판정은 off_two_stage (주), two_stage 는 참고
@@ -98,6 +98,14 @@ k22:
   follow: [0.25, 0.75]                  # 따름 비율 r 구간: < 0.25 안 따른다, 0.25–0.75 일부, ≥ 0.75 따른다
   metrics_e1: [L2P, L2Q, NPSS, foot_l2, foot_skate, skate_ratio, jitter, bjump, leg_ext]
   metrics_e2: [track, foot_skate, skate_ratio, jitter, leg_ext]
+
+# 발 → 몸 + 후처리 · 마지막 IK [결정 K24] (eval_k22.py --section k24 → analyze_k24.py, outputs/reinforce/k24/)
+# k22 설정을 그대로 물려받고 (YAML merge), 발 → 몸 의 후처리 · IK 변형을 더한다.
+k24:
+  <<: *k22
+  out: k24
+  f2b_variants: true                    # f2b_gt_post (식 23), f2b_gt_ramp (J5, 참고), f2b_gt_ik, f2b_gt_post_ik
+  noninf_margin: 0.05                   # "나쁘지 않다" = 클립·파일 CI 상한 < 이 값 × 기준선 값
 
 # 짧은 구간 이상 진단 [결정 K9]
 diag_short:

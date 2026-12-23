@@ -23,8 +23,16 @@
     run_info.json
 분석·표·판정은 reinforce/analyze_k22.py.
 
-실행 (프로젝트 루트, GPU, 학습이 돌고 있지 않을 때, 약 5 분):
-    python reinforce/eval_k22.py
+K24 (--section k24, 설정 reinforce.yaml k24 = k22 + f2b_variants): E1·E2 모두 발 → 몸 변형을 더 계산한다
+      f2b_gt_post    = 출력 y 에 식 23 후처리 (postprocess, mode mean; f2b_pred_post 와 같은 방식)
+      f2b_gt_ramp    = J5 ramp 후처리 (참고)
+      f2b_gt_ik      = ik_to_feet(f2b_gt, 준 발)
+      f2b_gt_post_ik = ik_to_feet(f2b_gt_post, 준 발)   (K24 주 방법)
+    출력은 outputs/reinforce/<k24.out>/perclip/. K22 방법도 같이 계산한다 (analyze_k24 가 K23 값과 같은지 확인).
+
+실행 (프로젝트 루트, GPU, 학습이 돌고 있지 않을 때, 약 1–2 분):
+    python reinforce/eval_k22.py                    # K22
+    python reinforce/eval_k22.py --section k24      # K24
 """
 from __future__ import annotations
 
@@ -55,11 +63,13 @@ from reinforce.common import (  # noqa: E402
 )
 from reinforce.condition import AXES, edit_feet, ik_to_feet, leg_extension  # noqa: E402
 from src.evaluation.inference import build_eval_dataset, cut_batch  # noqa: E402
+from src.training.context_inputs import postprocess  # noqa: E402
 from src.evaluation.metrics import (  # noqa: E402
     boundary_jump_per_clip, foot_skating_per_clip, global_quats, global_rot_pos, jitter_per_clip, skating_ratio_per_clip,
 )
 
 SET = "official"
+F2B_VARIANTS = ("f2b_gt_post", "f2b_gt_ramp", "f2b_gt_ik", "f2b_gt_post_ik")   # K24
 
 
 def parse_args() -> argparse.Namespace:
@@ -67,6 +77,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lengths", type=int, nargs="+", default=None, help="기본: k22.e1_lengths ∪ e2_lengths")
     ap.add_argument("--batch-size", type=int, default=None)
     ap.add_argument("--device", default=None)
+    ap.add_argument("--section", default="k22", choices=["k22", "k24"],
+                    help="reinforce.yaml 의 설정 절 (k22 = K22, k24 = K24: 발 → 몸 후처리 · 마지막 IK 변형 추가)")
     return ap.parse_args()
 
 
@@ -79,7 +91,8 @@ def ik_methods(bases) -> list[str]:
 def base_outputs(batch: dict, idx: slice, trans: int, models, off: OfficialPreds, body_window: str):
     """바탕 세 방법의 정규화 전 출력.
 
-    출력:  pb (PreparedBatch), spec, fb (FootBatch, 정답 발), x {"off_two_stage", "two_stage", "f2b_gt": (B, L, D)}
+    출력:  pb (PreparedBatch), spec, fb (FootBatch, 정답 발), x {"off_two_stage", "two_stage", "f2b_gt": (B, L, D)},
+           y (B, L, D) f2b_gt 의 정규화된 출력 (후처리 변형용)
     계산은 reinforce.common.predict_batch 의 train_hold 경로와 같다 (K21 값과 같아야 함, analyze_k22 가 확인).
     """
     run = models.ctx
@@ -90,18 +103,35 @@ def base_outputs(batch: dict, idx: slice, trans: int, models, off: OfficialPreds
     y = run_body_window(models.body_gt, pb.x_gt, foot_condition(fb), spec, run.layout, body_window)
     x = {"two_stage": bp.preds["two_stage"], "f2b_gt": run.norm.denormalize(y),
          "off_two_stage": off.x_raw("off_two_stage", idx, pb.x_gt_raw, run.ctx, run.layout.dim)}
-    return pb, spec, fb, x
+    return pb, spec, fb, x, y
 
 
 @torch.no_grad()
-def f2b_with_feet(models, pb, spec, fb: FootBatch, feet: Tensor, body_window: str) -> Tensor:
-    """f2b_gt 몸 모델에 다른 발 (B, L, 4, 3) 을 조건으로 준 출력 (B, L, D) 정규화 전. 접촉 라벨은 fb 그대로."""
+def f2b_with_feet(models, pb, spec, fb: FootBatch, feet: Tensor, body_window: str) -> tuple[Tensor, Tensor]:
+    """f2b_gt 몸 모델에 다른 발 (B, L, 4, 3) 을 조건으로 준 출력. 접촉 라벨은 fb 그대로.
+
+    출력:  (정규화 전 x_raw (B, L, D), 정규화된 y (B, L, D))
+    """
     run = models.ctx
     B, L = feet.shape[:2]
     raw = feet.reshape(B, L, FOOT_DIM)
     fb_e = FootBatch(pb=pb, foot_raw=raw, foot=models.foot.foot_norm.normalize(raw), contact=fb.contact)
     y = run_body_window(models.body_gt, pb.x_gt, foot_condition(fb_e), spec, run.layout, body_window)
-    return run.norm.denormalize(y)
+    return run.norm.denormalize(y), y
+
+
+def f2b_variants(x: dict, y: Tensor, run, pb, spec, feet: Tensor) -> dict:
+    """K24: 발 → 몸 출력의 후처리 · 마지막 IK 변형 (같은 준 발 feet (B, L, 4, 3) 에 맞춤).
+
+    입력:  x["f2b_gt"] (B, L, D) 정규화 전, y (B, L, D) 같은 출력의 정규화 값
+    출력:  {"f2b_gt_post": 식 23 (mean), "f2b_gt_ramp": J5 ramp, "f2b_gt_ik": IK, "f2b_gt_post_ik": 식 23 → IK}  각 (B, L, D)
+    """
+    s = spec.seq_slice
+    post = run.norm.denormalize(postprocess(y, pb.x_gt, spec))
+    return {"f2b_gt_post": post,
+            "f2b_gt_ramp": run.norm.denormalize(postprocess(y, pb.x_gt, spec, mode="ramp")),
+            "f2b_gt_ik": ik_to_feet(x["f2b_gt"], pb.offsets, run.skel, s, feet),
+            "f2b_gt_post_ik": ik_to_feet(post, pb.offsets, run.skel, s, feet)}
 
 
 def extra_metrics(gpos: Tensor, gpos_gt: Tensor, offsets: Tensor, skel, s: slice, ratio: float) -> dict:
@@ -119,9 +149,11 @@ def skate_pair(feet: Tensor, s: slice, skate: dict, f4_height: float) -> dict:
 
 
 @torch.no_grad()
-def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float, batch_size: int, do_e2: bool):
-    """길이 하나의 E1 (+ E2) 클립별 배열 dict 와 공식 예측 확인 오차."""
-    kc = rcfg["k22"]
+def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float, batch_size: int, do_e2: bool,
+                section: str = "k22"):
+    """길이 하나의 E1 (+ E2) 클립별 배열 dict 와 공식 예측 확인 오차. section = reinforce.yaml 의 설정 절."""
+    kc = rcfg[section]
+    variants = bool(kc.get("f2b_variants", False))                       # K24
     run = models.ctx
     skel = run.skel
     fidx = foot_indices(skel)
@@ -139,7 +171,7 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
         B = batch["root_pos"].shape[0]
         idx = slice(start, start + B)
         start += B
-        pb, spec, fb, x = base_outputs(batch, idx, trans, models, off, bw)
+        pb, spec, fb, x, y = base_outputs(batch, idx, trans, models, off, bw)
         s = spec.seq_slice
         L = pb.x_gt.shape[1]
         grot_gt, gpos_gt = global_rot_pos(pb.x_gt_raw, pb.offsets, skel, run.layout)
@@ -149,6 +181,8 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
         for b in kc["bases"]:
             x[f"{b}_ik"] = ik_to_feet(x[b], pb.offsets, skel, s, feet_gt)
             x[f"{b}_rik"] = ik_to_feet(x[b], pb.offsets, skel, s, feet_gt, root_shift=True)
+        if variants:
+            x.update(f2b_variants(x, y, run, pb, spec, feet_gt))
         body, feet = {}, {}
         for m, xr in x.items():
             grot, gpos = global_rot_pos(xr, pb.offsets, skel, run.layout)
@@ -178,7 +212,10 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
             feet_e, off_e = edit_feet(feet_gt, contacts, s, axis, float(cm))
             for k, v in skate_pair(feet_e, s, skate, f4_height).items():
                 put(f"e2_{name}__given__{k}", v)
-            xe = {"f2b_gt": f2b_with_feet(models, pb, spec, fb, feet_e, bw)}
+            xe_f, ye = f2b_with_feet(models, pb, spec, fb, feet_e, bw)
+            xe = {"f2b_gt": xe_f}
+            if variants:
+                xe.update(f2b_variants(xe, ye, run, pb, spec, feet_e))
             for b in kc["bases"]:
                 xe[f"{b}_ik"] = ik_to_feet(x[b], pb.offsets, skel, s, feet_e)
                 xe[f"{b}_rik"] = ik_to_feet(x[b], pb.offsets, skel, s, feet_e, root_shift=True)
@@ -197,13 +234,14 @@ def eval_length(ds, trans: int, models, rcfg, mean, std, skate, f4_height: float
                     put(f"e2_{name}__{m}__{k}", v)
                 put(f"e2_{name}__{m}__jitter", jitter_per_clip(gpos, s).cpu().numpy())
                 put(f"e2_{name}__{m}__leg_ext", leg_extension(gpos, pb.offsets, skel, s, ratio).cpu().numpy())
-    return {k: np.concatenate(v) for k, v in acc.items()}, dict(off.max_err), ["off_two_stage", "two_stage", "f2b_gt"] + ikm
+    methods = ["off_two_stage", "two_stage", "f2b_gt"] + ikm + (list(F2B_VARIANTS) if variants else [])
+    return {k: np.concatenate(v) for k, v in acc.items()}, dict(off.max_err), methods
 
 
 def main() -> None:
     args = parse_args()
     rcfg, ecfg = load_configs()
-    kc = rcfg["k22"]
+    kc = rcfg[args.section]
     rcfg["out_dir"] = f"{rcfg['out_dir']}/{kc['out']}"
     models = load_models(rcfg, args.device)
     run = models.ctx
@@ -220,13 +258,13 @@ def main() -> None:
         files.append(ds.files[fi].stem)
         starts.append(int(sp["start_frame"] + st))
     lengths = args.lengths or sorted(set(kc["e1_lengths"]) | set(kc["e2_lengths"]))
-    info = {"models": models.describe(), "k22": kc, "skate_ratio": skate, "f4_height_cm": f4_height, "batch_size": bs,
+    info = {"models": models.describe(), "section": args.section, args.section: kc, "skate_ratio": skate, "f4_height_cm": f4_height, "batch_size": bs,
             "official_check": {}, "time": datetime.now().isoformat(timespec="seconds")}
     print("모델:", json.dumps(info["models"], ensure_ascii=False))
     for trans in lengths:
         tic = time.time()
         arrs, chk, methods = eval_length(ds, trans, models, rcfg, mean, std, skate, f4_height, bs,
-                                         trans in kc["e2_lengths"])
+                                         trans in kc["e2_lengths"], args.section)
         arrs["clip_file"] = np.array(files)
         arrs["clip_start"] = np.array(starts, dtype=np.int64)
         arrs["clip_category"] = np.array([motion_name(f) for f in files])

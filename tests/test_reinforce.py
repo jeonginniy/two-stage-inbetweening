@@ -15,6 +15,7 @@
        길이별 판정 = L2P · F4 · 미끄러짐 비율 모두 클립·파일 단위 "better" 일 때만 성립
     9) 발 조건 IK 기준선 · 바꾼 발 (K22, reinforce/condition.py): IK 가 닿는 목표의 발 4 관절에 도달 (다리 밖·transition 밖
        불변), 루트 이동 변형 (_rik) 이 옮긴 루트를 되돌림, 발자국 가중치 규칙 (경계 0, 디딘 구간 일정, 보간), 발 편집이 발 단위 평행이동
+   10) 후처리 · 마지막 IK 판정 (K24, reinforce/analyze_k24.py): 비열등 = 클립·파일 CI 상한 둘 다 < 여유 × 기준선 값
 
 실행: pytest tests/test_reinforce.py -v
 """
@@ -25,6 +26,7 @@ import pytest
 import torch
 
 from reinforce.analyze import boot_counts, paired_values, verdict
+from reinforce.analyze_k24 import noninferior
 from reinforce.control import control_rcfg, length_verdicts
 from feet_to_body.evaluate import BodyRun
 from feet_to_body.model import build_body_model
@@ -406,3 +408,12 @@ def test_edit_feet_moves_planted_feet_rigidly():
     skel, offsets, x_gt, _, _ = _motion_x_raw()
     ext = leg_extension(_fk(x_gt, offsets, skel), offsets, skel, slice(6, 15), 0.0)
     assert torch.allclose(ext, torch.ones(1, dtype=ext.dtype))           # 문턱 0 이면 모든 다리·프레임
+
+
+def test_noninferior_needs_clip_and_file_upper_bounds_below_margin():
+    """K24 비열등: 상한 둘 다 < 0.05 × 기준선 값일 때만 성립 (같으면 불성립, 기준선 부호와 무관하게 |값| 사용)."""
+    base = {"baseline_value": 2.0}
+    assert noninferior({**base, "ci_hi": 0.09, "ci_hi_file": 0.099}, 0.05)
+    assert not noninferior({**base, "ci_hi": 0.09, "ci_hi_file": 0.1}, 0.05)      # 파일 상한 = 여유
+    assert not noninferior({**base, "ci_hi": 0.11, "ci_hi_file": -1.0}, 0.05)     # 클립 상한이 여유 위
+    assert noninferior({**base, "ci_hi": -0.5, "ci_hi_file": -0.2}, 0.05)         # "좋다" 면 비열등도 성립
