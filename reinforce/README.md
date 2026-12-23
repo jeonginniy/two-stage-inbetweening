@@ -4,6 +4,7 @@
 정확하고 발 미끄러짐이 적다" 를 **공식 Two-stage 와 같은 클립, 같은 지표 코드로** 검증한다.
 설계와 판정 규칙은 `docs/assumptions.md` K1–K9 (결과 전에 고정), 결과는 K10–K13 과 `docs/reinforce_report.md`.
 이 주장은 성립하지 않았고 (K10, K16, K19), 2026-12-22 에 주장을 "발 궤적 조건 제어" 로 바꿨다 (K20 사후, 결과 K21, `control.py`).
+2026-12-23 에 같은 발 정보를 쓰는 사후 IK 기준선과 옮긴 발 시험을 했다 (K22 설계, 결과 K23, `eval_k22.py` · `analyze_k22.py`).
 
 모든 명령은 프로젝트 루트에서, `.venv` 를 켜고 `export TSI_ENV=lab` 한 뒤 실행한다.
 설정은 `configs/eval/reinforce.yaml` (방법, 길이, 체크포인트, 미끄러짐 비율, bootstrap) + `configs/eval/lengths.yaml` (평가셋, L2P 통계, F4).
@@ -53,6 +54,19 @@ python reinforce/control.py        # → outputs/reinforce/control/{tables.md, s
 # 주장 성립 길이 (K20): official 30, official 40, official 45
 ```
 
+### 사후 IK 기준선 + 옮긴 발 (K22, K23)
+
+E1: 공식·내 Two-stage 출력을 준 발 (정답 발) 에 두 다리 IK 로 맞춘 기준선 (`_ik`) 과 루트 수평 이동 + IK (`_rik`).
+E2: 디딘 구간은 고정한 채 발자국을 옆 (lat) · 앞 (fwd) 으로 10 · 30 cm 옮긴 발로 발 → 몸 과 IK 를 비교한다.
+판정 V1–V4 는 K22 (결과 전에 커밋 `f3b3dc6`) 에 있다. 설정은 `reinforce.yaml` 의 `k22` 절이다.
+
+```bash
+python reinforce/eval_k22.py       # → outputs/reinforce/k22/perclip/ (GPU 약 1 분)
+python reinforce/analyze_k22.py    # → outputs/reinforce/k22/tables/ (약 20 초)
+# K21 과의 클립별 최대 차이: 0.00e+00 (60 항목)
+# E1 V1 (L2P) 성립 길이: [30, 40, 45]
+```
+
 ### 공식 Two-stage 내보내기 (3 번)
 
 공식 저장소 파일은 고치지 않는다. 새 스크립트는 clone 의 `ext/` 안에만 둔다 (CLAUDE.md 의 비교용 예외).
@@ -72,7 +86,7 @@ cd ~/projects/motion_inbetweening
 python reinforce/analyze.py | grep "README 확인"
 # README 확인: 8/8 칸이 4 자리까지 같음
 pytest tests/test_reinforce.py -q
-# 17 passed
+# 20 passed
 ```
 
 `eval_all.py` 는 공식 포즈를 내 정답 창에 끼울 때 정답과 경계 프레임 차이가 허용치 (`reinforce.yaml` `official.tol_*`)
@@ -88,6 +102,9 @@ pytest tests/test_reinforce.py -q
 | `analyze.py` | 주 표, README 확인, 발 오차 분해, 동작별 (A3), paired bootstrap (A4) |
 | `diag_short.py` | 정답 발 trans 5 이상 현상 진단 (A6): 창 길이 · target 뒤 발 · 후처리 · best vs last · val 곡선 |
 | `control.py` | 발 궤적 조건 제어 주장 (K20): 정답 발 조건의 추적 오차, 기준선 대비 bootstrap, 길이별 판정, 동작별 |
+| `condition.py` | 사후 IK 기준선 (`ik_to_feet`, 두 다리 IK + 발 방향, 루트 이동 선택), 발자국 편집 (`footstep_weights`, `edit_feet`), 다리 펴짐 비율 (K22) |
+| `eval_k22.py` | K22 E1 (IK 기준선) · E2 (옮긴 발) 의 클립별 지표 (GPU) |
+| `analyze_k22.py` | K22 표, bootstrap (K7 과 같은 표본), 판정 V1–V4, K21 값과 같은지 확인 |
 
 표준 미끄러짐 비율 (GMD / CondMDI 정의, 30 fps 적용) 은 `src/evaluation/metrics.skating_ratio_per_clip` 에 있다 (K8).
 기존 F4 지표 (`MetricAccumulator`) 는 바꾸지 않았다.

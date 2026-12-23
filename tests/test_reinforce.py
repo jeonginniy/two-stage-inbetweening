@@ -13,6 +13,8 @@
        run_body_window("eval") = 기존 계산, "train_hold" = 늘려서 실행 후 앞 L 프레임
     8) 발 궤적 조건 제어 (K20, reinforce/control.py): 주 방법만 바꾼 설정 사본 (원본 그대로),
        길이별 판정 = L2P · F4 · 미끄러짐 비율 모두 클립·파일 단위 "better" 일 때만 성립
+    9) 발 조건 IK 기준선 · 바꾼 발 (K22, reinforce/condition.py): IK 가 닿는 목표의 발 4 관절에 도달 (다리 밖·transition 밖
+       불변), 루트 이동 변형 (_rik) 이 옮긴 루트를 되돌림, 발자국 가중치 규칙 (경계 0, 디딘 구간 일정, 보간), 발 편집이 발 단위 평행이동
 
 실행: pytest tests/test_reinforce.py -v
 """
@@ -322,3 +324,85 @@ def test_length_verdicts_needs_clip_and_file_for_all_metrics():
     assert [k for k in ver] == [("official", 15), ("official", 30), ("long", 60)]     # official 먼저, 길이 순
     with pytest.raises(ValueError):
         length_verdicts(boot[:1], "f2b_gt")                                       # 지표가 빠지면 에러
+
+
+# -----------------------------------------------------------------------------
+# 9) 발 조건 IK 기준선 · 바꾼 발 (K22, reinforce/condition.py)
+# -----------------------------------------------------------------------------
+def _motion_x_raw(seed: int = 0, T: int = 20):
+    """가짜 LaFAN1 뼈대 + 부드러운 동작 → (skel, offsets (1,1,J,3), x_raw (1,T,D), 정렬 전 rot, root)."""
+    from tests.helpers import lafan_skeleton_with_fake_offsets, smooth_motion
+    skel = lafan_skeleton_with_fake_offsets(seed)
+    root, rot = smooth_motion(T, skel.num_joints, seed)
+    return skel, skel.offsets[None, None], encode_pose(root[None], rot[None]), rot[None], root[None]
+
+
+def _fk(x_raw, offsets, skel):
+    from src.data.representation import decode_pose
+    from src.data.skeleton import forward_kinematics, local_positions_from_root
+    root, rot = decode_pose(x_raw, FeatureLayout(skel.num_joints))
+    return forward_kinematics(rot, local_positions_from_root(root, offsets), skel.parents)[1]
+
+
+def test_ik_to_feet_reaches_given_feet():
+    from reinforce.condition import ik_to_feet
+    from foot_only.data import foot_indices
+    skel, offsets, x_gt, rot, root = _motion_x_raw()
+    fr = slice(6, 15)
+    fidx = foot_indices(skel)
+    g_gt = _fk(x_gt, offsets, skel)
+    legs = [skel.names.index(n) for s in ("Left", "Right") for n in (f"{s}UpLeg", f"{s}Leg", f"{s}Foot")]
+    rot_b = rot.clone()
+    rot_b[:, :, legs] = random_rotations((1, rot.shape[1], len(legs)), seed=3, max_mid_deg=20.0) @ rot[:, :, legs]
+    x_b = encode_pose(root, rot_b)                                       # 다리만 틀린 바탕 (엉덩이 위치는 정답과 같음)
+    out = ik_to_feet(x_b, offsets, skel, fr, g_gt[:, :, fidx])
+    g_o, g_b = _fk(out, offsets, skel), _fk(x_b, offsets, skel)
+    assert (g_o[:, fr][:, :, fidx] - g_gt[:, fr][:, :, fidx]).norm(dim=-1).max() < 1e-3    # 발목·발가락 모두 도달
+    assert (g_b[:, fr][:, :, fidx] - g_gt[:, fr][:, :, fidx]).norm(dim=-1).max() > 1.0     # 원래는 틀림
+    others = [j for j in range(skel.num_joints) if j not in legs + list(fidx)
+              and skel.names[j] not in ("LeftToe", "RightToe")]
+    assert torch.allclose(g_o[:, :, others], g_b[:, :, others], atol=1e-9)                 # 다리 밖은 그대로
+    outside = [0, 1, 2, 3, 4, 5, 15, 16, 17, 18, 19]
+    assert torch.allclose(out[:, outside], x_b[:, outside])                                # transition 밖 그대로
+    # 루트를 옮긴 바탕: _rik 은 루트 XZ 를 발 중심 차이만큼 되돌려 정답과 같아진다
+    root_s = root.clone()
+    root_s[:, fr, 0] += 5.0
+    root_s[:, fr, 2] -= 3.0
+    x_s = encode_pose(root_s, rot)
+    out_r = ik_to_feet(x_s, offsets, skel, fr, g_gt[:, :, fidx], root_shift=True)
+    assert (_fk(out_r, offsets, skel) - g_gt).norm(dim=-1).max() < 1e-6
+
+
+def test_footstep_weights_rule():
+    from reinforce.condition import footstep_weights
+    L, s, e = 20, 5, 15                                                   # n = 10
+    c = np.zeros(L, dtype=bool)
+    c[[4, 5]] = True                                                      # 경계 s−1 에 닿은 구간 → 0
+    c[[8, 9, 10]] = True                                                  # 안쪽 구간 → 중심 9 의 값으로 일정
+    c[[14, 15]] = True                                                    # 경계 e 에 닿은 구간 → 0
+    w = footstep_weights(c, s, e)
+    val = np.sin(np.pi * (9 - s + 1) / (e - s + 1))
+    assert np.all(w[:s] == 0) and np.all(w[e:] == 0) and w[5] == 0 and w[14] == 0
+    assert np.allclose(w[8:11], val)
+    assert np.allclose(w[6:8], [val / 3, 2 * val / 3]) and np.allclose(w[11:14], [3 * val / 4, val / 2, val / 4])
+    assert np.all(footstep_weights(np.zeros(L, dtype=bool), s, e) == 0)  # 접촉이 없으면 경계 0 사이 보간 = 0
+
+
+def test_edit_feet_moves_planted_feet_rigidly():
+    from reinforce.condition import edit_feet, leg_extension
+    B, L, fr = 2, 20, slice(5, 15)
+    feet = torch.randn(B, L, 4, 3, dtype=torch.float64)
+    con = torch.zeros(B, L, 4, dtype=torch.bool)
+    con[:, 8:11, 0] = True                                                # 왼발: 발목 라벨만 → 발 전체가 접촉
+    con[:, 9:12, 3] = True                                                # 오른발: 발가락 라벨만
+    fe, off = edit_feet(feet, con, fr, "z", 30.0)
+    assert torch.all(off[..., [0, 1]] == 0) and torch.all(off[:, :5] == 0) and torch.all(off[:, 15:] == 0)
+    assert torch.equal(off[:, :, 0], off[:, :, 1]) and torch.equal(off[:, :, 2], off[:, :, 3])   # 같은 발은 같은 양
+    assert torch.allclose(off[:, 8:11, 0, 2], off[:, 8:9, 0, 2].expand(B, 3))                    # 디딘 동안 일정
+    assert float(off[..., 2].max()) <= 30.0 + 1e-9 and float(off[:, 9, 0, 2].min()) > 20.0
+    assert torch.allclose(fe - off, feet)
+    with pytest.raises(ValueError):
+        edit_feet(feet, con, fr, "y", 10.0)
+    skel, offsets, x_gt, _, _ = _motion_x_raw()
+    ext = leg_extension(_fk(x_gt, offsets, skel), offsets, skel, slice(6, 15), 0.0)
+    assert torch.allclose(ext, torch.ones(1, dtype=ext.dtype))           # 문턱 0 이면 모든 다리·프레임
